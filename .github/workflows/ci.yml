@@ -1,0 +1,49 @@
+# CI for herdr-beads.
+# Third-party actions are pinned to full commit SHAs (supply-chain hardening;
+# see github.com/actions/security-guides/security-hardening-for-github-actions).
+# Keep the SHA and the trailing `# vX.Y.Z` comment in sync when bumping.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read          # least privilege; nothing here needs write access
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false    # both OS legs run even if one fails
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # living action — master @ 2026-08-05
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry, target dirs, build artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Lint (warnings denied)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Build
+        run: cargo build --all-targets
+
+      - name: Test (all features)
+        run: cargo test --all-features
