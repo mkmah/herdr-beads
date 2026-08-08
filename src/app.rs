@@ -29,6 +29,10 @@ pub struct App {
     pub scope: Scope,
     pub view: View,
     pub beads: Vec<Bead>,
+    /// Beads bd currently reports as blocked (open but with an active blocker).
+    /// They render in the `blocked` group even though their stored status is
+    /// `open`.
+    pub blocked: HashSet<String>,
     pub selected: Option<String>,
     pub collapsed: HashSet<String>,
     pub show_closed: bool,
@@ -50,11 +54,19 @@ pub struct App {
 
 impl App {
     pub fn new(mode: Mode, scope: Scope) -> Self {
-        let mut app = App {
+        let mut app = Self::base(mode, scope);
+        app.reload();
+        app
+    }
+
+    /// Raw state without loading bd data (used by `new` and by unit tests).
+    fn base(mode: Mode, scope: Scope) -> Self {
+        App {
             mode,
             scope,
             view: mode.default_view(),
             beads: Vec::new(),
+            blocked: HashSet::new(),
             selected: None,
             collapsed: HashSet::new(),
             show_closed: false,
@@ -71,9 +83,7 @@ impl App {
             status_msg: String::new(),
             should_quit: false,
             hits: Hits::default(),
-        };
-        app.reload();
-        app
+        }
     }
 
     // ---------------------------------------------------------- data
@@ -97,6 +107,7 @@ impl App {
                 self.beads = Vec::new();
             }
         }
+        self.blocked = bd::blocked_ids(self.scope).unwrap_or_default();
         self.detail_cache.clear();
         self.ensure_selected();
         self.refresh_detail();
@@ -108,6 +119,17 @@ impl App {
 
     fn is_visible(&self, b: &Bead) -> bool {
         self.passes_filter(b) && (self.show_closed || !b.is_closed())
+    }
+
+    /// The board group a bead belongs to. Open beads bd reports as blocked are
+    /// reclassified into the `blocked` group (even though their stored status
+    /// is `open`); everything else keeps its stored status.
+    pub fn group_of<'a>(&self, b: &'a Bead) -> &'a str {
+        if b.status == "blocked" || (b.status == "open" && self.blocked.contains(&b.id)) {
+            "blocked"
+        } else {
+            b.status.as_str()
+        }
     }
 
     /// Board statuses in column order: known board statuses (minus closed unless
@@ -131,7 +153,7 @@ impl App {
         let mut v: Vec<&Bead> = self
             .beads
             .iter()
-            .filter(|b| b.status == status && self.is_visible(b))
+            .filter(|b| self.group_of(b) == status && self.is_visible(b))
             .collect();
         v.sort_by(|a, b| {
             a.priority
@@ -320,7 +342,9 @@ impl App {
         if statuses.is_empty() {
             return;
         }
-        let cur = self.selected_bead().map(|b| b.status.clone());
+        let cur = self
+            .selected_bead()
+            .map(|b| self.group_of(b).to_string());
         let cur_idx = cur
             .and_then(|s| statuses.iter().position(|x| *x == s))
             .unwrap_or(0) as i32;
@@ -383,7 +407,7 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(cur) = self.selected_bead().map(|b| b.status.clone()) else {
+        let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
             return;
         };
         let statuses = self.board_statuses();
@@ -467,7 +491,10 @@ impl App {
     /// Focus the selected bead's status group: collapse every other group, or
     /// expand all again when already focused. A no-op-friendly solo toggle.
     pub fn focus_status(&mut self) {
-        let Some(cur) = self.selected_bead().map(|b| b.status.clone()) else {
+        let Some(cur) = self
+            .selected_bead()
+            .map(|b| self.group_of(b).to_string())
+        else {
             return;
         };
         let all = self.board_statuses();
@@ -644,5 +671,45 @@ impl App {
             self.show_detail = !self.show_detail;
         }
         self.refresh_detail();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bd::types::Bead;
+
+    fn bead(id: &str, status: &str) -> Bead {
+        Bead {
+            id: id.into(),
+            title: format!("title-{id}"),
+            status: status.into(),
+            priority: 2,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn derived_blocked_partitions_the_open_group() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![
+            bead("a", "open"),
+            bead("b", "open"),
+            bead("c", "open"),
+            bead("d", "blocked"),
+        ];
+        // bd reports b as blocked even though its stored status is open.
+        app.blocked.insert("b".into());
+        assert_eq!(app.ids_in("open"), vec!["a", "c"]);
+        assert_eq!(app.ids_in("blocked"), vec!["b", "d"]);
+        assert_eq!(app.ids_in("in_progress"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn stored_open_without_blocker_stays_open() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        assert_eq!(app.ids_in("open"), vec!["a"]);
+        assert_eq!(app.ids_in("blocked"), Vec::<String>::new());
     }
 }

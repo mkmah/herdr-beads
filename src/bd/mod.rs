@@ -8,6 +8,7 @@ pub mod types;
 
 use crate::model::Scope;
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use types::Bead;
@@ -59,26 +60,25 @@ pub fn parse_list(s: &str) -> Result<Vec<Bead>> {
 
 // ---------------------------------------------------------------- reads
 
-/// The full board: `bd list`, augmented with closed issues when asked (bd's
-/// default list omits some done states depending on config).
-pub fn load(scope: Scope, include_closed: bool) -> Result<Vec<Bead>> {
-    let mut beads = parse_list(&run(scope, &["list", "--json"])?)?;
-    if include_closed {
-        // Best-effort: merge in closed issues. Ignore if the flag is rejected.
-        if let Ok(s) = run(scope, &["list", "--status", "closed", "--json"]) {
-            if let Ok(extra) = parse_list(&s) {
-                let have: std::collections::HashSet<_> =
-                    beads.iter().map(|b| b.id.clone()).collect();
-                beads.extend(extra.into_iter().filter(|b| !have.contains(&b.id)));
-            }
-        }
-    }
-    Ok(beads)
+/// The full board. `bd list`'s default filter silently omits some statuses
+/// (currently `pinned` and `closed`), so we always ask for `--all` and let the
+/// App hide closed issues via `is_visible()`/`show_closed`. `--all` does not
+/// pull in gates, infrastructure, or template beads.
+pub fn load(scope: Scope, _include_closed: bool) -> Result<Vec<Bead>> {
+    parse_list(&run(scope, &["list", "--all", "--json"])?)
 }
 
 pub fn show(scope: Scope, id: &str) -> Result<Option<Bead>> {
     let v = parse_list(&run(scope, &["show", id, "--json"])?)?;
     Ok(v.into_iter().next())
+}
+
+/// Ids bd reports as blocked right now (open issues with an active blocker),
+/// via `bd blocked --json`. The board reclassifies those into the Blocked
+/// group even though their stored status is `open`.
+pub fn blocked_ids(scope: Scope) -> Result<HashSet<String>> {
+    let v = parse_list(&run(scope, &["blocked", "--json"])?)?;
+    Ok(v.into_iter().map(|b| b.id).collect())
 }
 
 // ---------------------------------------------------------------- writes

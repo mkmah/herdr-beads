@@ -3,32 +3,45 @@
 //! the bd bridge parses and groups correctly.
 
 use crate::bd;
+use crate::bd::types::Bead;
 use crate::model::{status_glyph, status_label, status_rank, Scope};
 use anyhow::Result;
 
 pub fn run(scope: Scope) -> Result<()> {
     let beads = bd::load(scope, true)?;
+    let blocked = bd::blocked_ids(scope).unwrap_or_default();
     println!(
         "herdr-beads selftest - {} beads · scope {}\n",
         beads.len(),
         scope.label()
     );
 
-    let mut statuses: Vec<String> = beads.iter().map(|b| b.status.clone()).collect();
+    let group = |b: &Bead| -> String {
+        if b.status == "blocked" || (b.status == "open" && blocked.contains(&b.id)) {
+            "blocked".into()
+        } else {
+            b.status.clone()
+        }
+    };
+
+    let mut statuses: Vec<String> = beads.iter().map(&group).collect();
     statuses.sort();
     statuses.dedup();
     statuses.sort_by_key(|s| (status_rank(s), s.clone()));
 
     for status in statuses {
-        let mut group: Vec<&_> = beads.iter().filter(|b| b.status == status).collect();
-        group.sort_by_key(|a| a.priority);
+        let mut members: Vec<&_> = beads
+            .iter()
+            .filter(|b| group(b) == status)
+            .collect();
+        members.sort_by_key(|a| a.priority);
         println!(
             "{} {} ({})",
             status_glyph(&status),
             status_label(&status),
-            group.len()
+            members.len()
         );
-        for b in group {
+        for b in members {
             println!(
                 "  P{} {:<14} {}",
                 b.priority,

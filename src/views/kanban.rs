@@ -21,7 +21,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     // One-column gutter so adjacent boxes never share a border edge.
     let rects = Layout::horizontal(constraints).spacing(1).split(area);
 
-    let sel_status = app.selected_bead().map(|b| b.status.clone());
+    let sel_status = app.selected_bead().map(|b| app.group_of(b).to_string());
 
     for (i, (status, col_ids)) in cols.iter().enumerate() {
         let rect = rects[i];
