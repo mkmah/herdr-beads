@@ -19,7 +19,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("Enter", "open detail"),
         ("Space / L", "frontier: open the launch picker"),
         (
-            "Enter · Shift+Enter",
+            "Enter · Ctrl+Enter",
             "in the launch picker: launch focused / keep the board (Esc cancels)",
         ),
         ("d", "toggle detail pane / modal"),
@@ -157,11 +157,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         match key.code {
-            // Enter submits focused; Shift+Enter launches keep-focus.
+            // Enter submits focused; Ctrl+Enter launches keep-focus (Shift+Enter
+            // is unreliable across terminals, so keep-focus is Control-based).
             KeyCode::Enter => {
                 let focus = !key
                     .modifiers
-                    .contains(ratatui::crossterm::event::KeyModifiers::SHIFT);
+                    .contains(ratatui::crossterm::event::KeyModifiers::CONTROL);
                 app.submit_launch_picker(focus);
             }
             KeyCode::Tab | KeyCode::Down => {
@@ -208,6 +209,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     let sel = app.selected.clone();
 
     match key.code {
+        // While a launch is in flight, quitting would kill the background
+        // thread mid-send and the prompt would be dropped from the new
+        // tab/pane. Block q until the send lands (a focused launch closes the
+        // board itself once it queues).
+        KeyCode::Char('q') if app.launch_pending.is_some() => {
+            app.status_msg =
+                "launch in flight — wait for it to queue, then it closes itself".into();
+        }
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Esc => {
             // Esc never quits (use q) - it only backs out of a layer.

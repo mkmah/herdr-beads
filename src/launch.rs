@@ -1,7 +1,7 @@
 //! The launch picker: two fields (Agent, then Surface) pre-filled from the
 //! launch config, mirroring the edit form's navigation (Tab/ArrowDown next
 //! field, Shift+Tab/ArrowUp previous, Left/Right cycle choices). Enter
-//! launches the pick — focused on the new tab/pane — and Shift+Enter launches
+//! launches the pick — focused on the new tab/pane — and Ctrl+Enter launches
 //! without stealing the board's focus. Esc cancels with no side effect.
 //!
 //! Purely a state model over the config and a row: it computes the exact
@@ -94,7 +94,7 @@ impl LaunchPicker {
 
     /// Build the ready-to-send launch plan for this picker. The single place
     /// a picker becomes a `LaunchPlan`; the app and its tests share it. `focus`
-    /// is chosen at submit time: Enter launches focused, Shift+Enter keeps the
+    /// is chosen at submit time: Enter launches focused, Ctrl+Enter keeps the
     /// board in focus.
     pub fn plan(&self, config: &Config, cwd: &str, focus: bool) -> crate::launcher::LaunchPlan {
         crate::launcher::LaunchPlan {

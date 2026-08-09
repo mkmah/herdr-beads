@@ -700,7 +700,7 @@ impl App {
     /// Submit the launch picker on a background thread so the board never
     /// blocks on herdr (the launch protocol can wait on the agent for a while).
     /// `focus` decides the launch variant: Enter focuses the new tab/pane and
-    /// the board closes once the launch lands; Shift+Enter keeps the board's
+    /// the board closes once the prompt is queued; Ctrl+Enter keeps the board's
     /// focus so it stays open. Either way the picker closes right away.
     pub fn submit_launch_picker(&mut self, focus: bool) {
         let Some(p) = self.launch_picker.clone() else {
@@ -723,8 +723,8 @@ impl App {
 
     /// Poll the in-flight launch (called from the event loop each tick). The
     /// herdr work runs on its own thread so the board stays responsive. When
-    /// the launch lands: a focused launch closes the board (the new tab/pane
-    /// has the attention); a keep-focus launch just reports back.
+    /// the prompt has been queued: a focused launch closes the board (the new
+    /// tab/pane has the attention); a keep-focus launch just reports back.
     pub fn poll_launch(&mut self) {
         let Some(pend) = self.launch_pending.take() else {
             return;

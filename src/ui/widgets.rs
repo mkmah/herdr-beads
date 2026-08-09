@@ -276,7 +276,7 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
 /// The Frontier launch picker modal: the row id in the title, agent dropdown
 /// and surface chips, the wrapped command preview with the copy chip right
 /// beside the command text (no detached footer button), and a footer spelling
-/// out Enter (focused) vs Shift+Enter (keep board focus) vs Esc. Mouse hit
+/// out Enter (focused) vs Ctrl+Enter (keep board focus) vs Esc. Mouse hit
 /// rects for the picker's interactive bits are recorded in `hits`.
 pub fn render_launch_picker(
     f: &mut Frame,
@@ -286,7 +286,21 @@ pub fn render_launch_picker(
     picker: &crate::launch::LaunchPicker,
 ) {
     use crate::launch::{preview_lines, FIELD_AGENT, FIELD_SURFACE};
-    let rect = centered_rect(72, 54, area);
+    // The modal must always fit its content: 10 base rows plus any open agent
+    // dropdown, so the footer can never spill past the border on a short dock.
+    let popover_h = if picker.agent_popover {
+        config.agent.options.len() as u16
+    } else {
+        0
+    };
+    let need_h = (10 + popover_h).min(area.height.saturating_sub(2));
+    let need_w = ((area.width as u32 * 72 / 100) as u16).max(10);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(need_w) / 2,
+        area.y + area.height.saturating_sub(need_h).saturating_sub(2) / 2,
+        need_w.min(area.width),
+        need_h + 2,
+    );
     let inner = Rect::new(
         rect.x + 1,
         rect.y + 1,
@@ -299,7 +313,7 @@ pub fn render_launch_picker(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::MAUVE))
         .title(format!(
-            " Launch · {} · enter: focus · shift+enter: keep · esc: cancel ",
+            " Launch · {} · enter: focus · ctrl+enter: keep · esc: cancel ",
             picker.id
         ))
         .style(Style::default().bg(Color::Reset));
@@ -415,8 +429,9 @@ pub fn render_launch_picker(
     y += 2;
 
     // Footer: the two launch variants + Esc. Enter submits focused (the new
-    // tab/pane takes the focus and the board closes); Shift+Enter submits
-    // keep-focus (the board stays open).
+    // tab/pane takes the focus and the board closes); Ctrl+Enter submits
+    // keep-focus (the board stays open). Labels in a fixed column so the
+    // descriptions align down the modal.
     let row_kind = if picker.map_row {
         "map row"
     } else {
@@ -432,32 +447,24 @@ pub fn render_launch_picker(
         Style::default().fg(theme::OVERLAY1),
     );
     y += 1;
-    f.buffer_mut()
-        .set_string(inner.x, y, "  Enter", Style::default().fg(theme::MAUVE));
+    let desc_x = inner.x + 14;
+    let key_style = Style::default().fg(theme::MAUVE);
+    let desc_style = Style::default().fg(theme::SUBTEXT);
+    f.buffer_mut().set_string(inner.x, y, " Enter", key_style);
     f.buffer_mut().set_string(
-        inner.x + 9,
+        desc_x,
         y,
         "launch into a new tab/pane & focus it",
-        Style::default().fg(theme::SUBTEXT),
+        desc_style,
     );
     y += 1;
     f.buffer_mut()
-        .set_string(inner.x, y, "Shift+Enter", Style::default().fg(theme::MAUVE));
-    f.buffer_mut().set_string(
-        inner.x + 13,
-        y,
-        "launch into a new tab/pane, keep the board",
-        Style::default().fg(theme::SUBTEXT),
-    );
-    y += 1;
+        .set_stringn(inner.x, y, " Ctrl+Enter", 13, key_style);
     f.buffer_mut()
-        .set_string(inner.x, y, "  Esc", Style::default().fg(theme::MAUVE));
-    f.buffer_mut().set_string(
-        inner.x + 9,
-        y,
-        "cancel",
-        Style::default().fg(theme::SUBTEXT),
-    );
+        .set_string(desc_x, y, "launch, keep the board open", desc_style);
+    y += 1;
+    f.buffer_mut().set_string(inner.x, y, " Esc", key_style);
+    f.buffer_mut().set_string(desc_x, y, "cancel", desc_style);
 }
 
 /// Status picker overlay: board statuses numbered 1-9 for a one-key retag.

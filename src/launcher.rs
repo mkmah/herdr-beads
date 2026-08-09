@@ -1,16 +1,16 @@
 //! The herdr launch bridge: builds and runs the `herdr ...` argv for a
 //! Frontier launch — a new tab OR a right-split pane with the chosen agent,
-//! the exact command delivered to it with prompt-with-retry. Everything uses
+//! the exact command queued to it with a single `agent prompt`. Everything uses
 //! an argv VECTOR (never a shell) so the command text and its bead id can
 //! never be injected, mirroring the bd bridge.
 //!
-//! This ticket lands the full launch surface:
 //!   • `tab`  → `tab create` in the board's cwd, focused unless the keep-focus
-//!     launch variant (Shift+Enter in the picker) asked for `--no-focus`;
+//!     launch variant (Ctrl+Enter in the picker) asked for `--no-focus`;
 //!   • `pane` → `pane split --current --direction right --ratio 0.5 --cwd`,
 //!     a sibling pane exactly half the width;
-//!   • delivery is prompt-with-retry: `agent prompt`, read the visible output
-//!     for the command marker, `agent wait --until idle` (30s), retry once.
+//!   • delivery is a single `agent prompt`: herdr queues the command into the
+//!     agent's pane on success, so there is exactly one send — no marker
+//!     polling and no retry, which would queue a duplicate prompt.
 //! Launch runs on a background thread (see `App::submit_launch_picker`) so the
 //! board never blocks on herdr.
 
@@ -19,17 +19,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Stdio};
-
-/// Number of prompt sends before surfacing failure (one send + one retry).
-pub const PROMPT_ATTEMPTS: usize = 2;
-/// How long `agent wait --until idle` gives the freshly-launched agent to
-/// settle after picking up the command.
-pub const IDLE_TIMEOUT_MS: u64 = 30_000;
-/// How many times we re-read the visible marker before calling a send "not
-/// picked up", giving the agent a beat to render the text into its pane.
-pub const MARKER_POLLS: usize = 5;
-/// The pause between marker re-reads, in milliseconds.
-pub const MARKER_POLL_MS: u64 = 200;
 
 /// Resolve the herdr binary the same way bd's bridge resolves bd: an explicit
 /// HERDR_BIN_PATH wins, then the common Homebrew/usr locations, then PATH.
@@ -77,17 +66,6 @@ pub fn run(args: &[&str]) -> Result<Value> {
     Ok(v.get("result").cloned().unwrap_or(v))
 }
 
-/// Run a herdr subcommand that returns terminal text (agent read) and return
-/// the raw stdout as a String, for marker matching.
-pub fn run_text(args: &[&str]) -> Result<String> {
-    let out = spawn_herdr(args)?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("herdr {}: {}", args.join(" "), err.trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// What a launch needs to go out: where, at whom, and with what text.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
@@ -101,7 +79,7 @@ pub struct LaunchPlan {
     pub command: String,
     pub surface: Surface,
     /// true (Enter) focuses the new tab/pane and closes the board; false
-    /// (Shift+Enter) keeps the board's focus so it stays open.
+    /// (Ctrl+Enter) keeps the board's focus so it stays open.
     pub focus: bool,
 }
 
@@ -135,9 +113,9 @@ pub fn agent_name(id: &str) -> String {
     s
 }
 
-/// Launch the plan: surface create (tab or pane) → agent start → prompt-with-
-/// retry. Every step carries a user-readable context so a failure at create /
-/// start / prompt names the failing step.
+/// Launch the plan: surface create (tab or pane) → agent start → prompt. Every
+/// step carries a user-readable context so a failure at create / start / prompt
+/// names the failing step.
 pub fn launch(plan: &LaunchPlan) -> Result<()> {
     let name = agent_name(&plan.label);
     let pane_id = match plan.surface {
@@ -180,7 +158,7 @@ pub fn split_pane_id(res: &Value) -> Option<&str> {
 }
 
 /// `tab create` argv: cwd, label, and the focus flag the launch variant wants.
-/// Keep-focus (Shift+Enter in the picker) adds `--no-focus` so the board keeps
+/// Keep-focus (Ctrl+Enter in the picker) adds `--no-focus` so the board keeps
 /// the attention.
 pub fn tab_create_args(cwd: &str, label: &str, focus: bool) -> Vec<String> {
     let mut v = vec![
@@ -241,93 +219,15 @@ pub fn agent_prompt_args(name: &str, command: &str) -> Vec<String> {
     vec!["agent".into(), "prompt".into(), name.into(), command.into()]
 }
 
-/// `agent read` argv: the agent's current VISIBLE output, the delivery marker.
-pub fn agent_read_args(name: &str) -> Vec<String> {
-    vec![
-        "agent".into(),
-        "read".into(),
-        name.into(),
-        "--source".into(),
-        "visible".into(),
-    ]
-}
-
-/// `agent wait` argv: block until the agent reaches `idle`, at most
-/// `timeout_ms` — the delivery confirmation after a prompt.
-pub fn agent_idle_args(name: &str, timeout_ms: u64) -> Vec<String> {
-    vec![
-        "agent".into(),
-        "wait".into(),
-        name.into(),
-        "--until".into(),
-        "idle".into(),
-        "--timeout".into(),
-        timeout_ms.to_string(),
-    ]
-}
-
-/// Does the agent's visible output show the command marker (the text we sent)?
-/// This is how prompt-with-retry confirms the agent picked the prompt up. Pure
-/// so the delivery policy is unit-testable.
-pub fn marker_seen(output: &str, command: &str) -> bool {
-    let output: String = output.chars().filter(|c| *c != '\x1b').collect();
-    let command = command.trim();
-    !command.is_empty() && output.contains(command)
-}
-
-/// The prompt-with-retry driver, generic over the three herdr shell steps so
-/// the retry policy is testable without a live herdr. `send` runs `agent
-/// prompt`, `read_marker` returns the agent's visible output, `wait_idle` runs
-/// `agent wait`. After each send, poll the marker up to `polls` times; once the
-/// agent visibly picked the text up, wait for it to go idle and succeed. If the
-/// first send is never picked up, send the prompt once more (retry). A send or
-/// marker-check failure surfaces immediately with the source named.
-fn deliver_marker(
-    name: &str,
-    command: &str,
-    send: &dyn Fn(&str, &str) -> Result<()>,
-    read: &dyn Fn(&str) -> Result<String>,
-    wait: &dyn Fn(&str) -> Result<()>,
-) -> Result<()> {
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        send(name, command).with_context(|| format!("sending the command to agent {name}"))?;
-        // Poll the visible marker a little: the agent needs a beat to render.
-        for _ in 0..MARKER_POLLS {
-            let visible = read(name)
-                .with_context(|| format!("reading agent {name}'s output for the marker"))?;
-            if marker_seen(&visible, command) {
-                wait(name).with_context(|| format!("waiting for agent {name} to go idle"))?;
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(MARKER_POLL_MS));
-        }
-        if attempts >= PROMPT_ATTEMPTS {
-            bail!(
-                "agent {name} did not pick up the prompt \"{command}\" after {PROMPT_ATTEMPTS} attempts — \
-                 check the new pane/tab"
-            );
-        }
-    }
-}
-
-/// Deliver the exact command to the agent: `agent prompt`, then confirm it with
-/// the visible marker and wait-for-idle (30s) protocol, retrying once.
+/// Deliver the exact command to the agent with a single `agent prompt`. herdr
+/// reports success once the text is queued into the agent's pane, so one send
+/// is the whole delivery — no marker polling, no wait, and no retry (a retry
+/// would queue a duplicate prompt in the agent).
 pub fn deliver_prompt(name: &str, command: &str) -> Result<()> {
-    deliver_marker(
-        name,
-        command,
-        &|n, c: &str| {
-            let a = agent_prompt_args(n, c);
-            run(&strs(&a)).map(|_| ())
-        },
-        &|n: &str| run_text(&strs(&agent_read_args(n))),
-        &|n: &str| {
-            let a = agent_idle_args(n, IDLE_TIMEOUT_MS);
-            run(&strs(&a)).map(|_| ())
-        },
-    )
+    let a = agent_prompt_args(name, command);
+    run(&strs(&a))
+        .with_context(|| format!("sending the command to agent {name}"))
+        .map(|_| ())
 }
 
 /// String helper: a '&[String]' as 'Vec<&str>' for cmd.args.
@@ -500,48 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_read_and_idle_argv_name_the_steps() {
-        let r = agent_read_args("herdr_beads_uso_7");
-        assert_eq!(
-            r,
-            vec![
-                "agent".to_string(),
-                "read".to_string(),
-                "herdr_beads_uso_7".to_string(),
-                "--source".to_string(),
-                "visible".to_string(),
-            ]
-        );
-        let w = agent_idle_args("herdr_beads_uso_7", 30_000);
-        assert_eq!(
-            w,
-            vec![
-                "agent".to_string(),
-                "wait".to_string(),
-                "herdr_beads_uso_7".to_string(),
-                "--until".to_string(),
-                "idle".to_string(),
-                "--timeout".to_string(),
-                "30000".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn marker_seen_matches_the_command_in_messy_output() {
-        // The visible read is terminal text; junk around is fine, exact substring
-        // and empty commands are rejected.
-        let out = "      \u{1b}e \u{1b}[31m/wayfinder herdr-beads-uso.7\u{1b}[m next line";
-        assert!(marker_seen(out, "/wayfinder herdr-beads-uso.7"));
-        assert!(marker_seen(
-            "anything /implement abc done",
-            "/implement abc"
-        ));
-        assert!(!marker_seen("no command here", "/wayfinder abc"));
-        assert!(!marker_seen("anything", ""));
-    }
-
-    #[test]
     fn tab_and_split_pane_id_extract_from_results() {
         let tab: Value =
             serde_json::from_str(r#"{"root_pane":{"tab":{"id":"t"},"pane_id":"wS:p1"}}"#).unwrap();
@@ -553,62 +411,26 @@ mod tests {
         assert_eq!(split_pane_id(&flat), Some("wS:p3"));
     }
 
-    /// Retry delivery: the first send's marker is never seen, the retry's is
-    /// seen immediately, and idle-wait runs once. Two prompt sends total.
+    /// Delivery is a single prompt: exactly one `agent prompt` is queued, with
+    /// no read/wait/retry steps — a retry would queue a duplicate message in
+    /// the agent's pane. `deliver_prompt` runs `agent prompt` and nothing else.
     #[test]
-    fn prompt_delivery_retries_once_then_confirms_idle() {
-        let sends = std::cell::Cell::new(0);
-        let waits = std::cell::Cell::new(0);
-        // No marker on the first send; the retried send's read shows it.
-        let r = deliver_marker(
-            "ag",
-            "/wayfinder abc",
-            &|_, _| {
-                sends.set(sends.get() + 1);
-                Ok(())
-            },
-            &|_| {
-                if sends.get() == 1 {
-                    Ok("boot".into())
-                } else {
-                    Ok("n /wayfinder abc".into())
-                }
-            },
-            &|_| {
-                waits.set(waits.get() + 1);
-                Ok(())
-            },
-        );
-        assert!(r.is_ok(), "delivery should succeed after the retry: {r:?}");
-        assert_eq!(sends.get(), 2, "prompt must be sent once + retry once");
-        assert!(
-            waits.get() >= 1,
-            "idle wait must run on the successful send"
-        );
-    }
-
-    #[test]
-    fn prompt_delivery_surfaces_failure_after_both_attempts() {
-        let sends = std::cell::Cell::new(0);
-        let r = deliver_marker(
-            "hermes",
-            "/wayfinder abc",
-            &|_, _| {
-                sends.set(sends.get() + 1);
-                Ok(())
-            },
-            &|_| Ok("no marker ever".into()),
-            &|_| unreachable!("wait must not run when the marker never appears"),
-        );
-        let err = r.unwrap_err().to_string();
-        assert!(
-            err.contains("did not pick up") && err.contains("/wayfinder abc"),
-            "got: {err}"
+    fn prompt_delivery_is_a_single_send() {
+        // The argv is the whole delivery: one `agent prompt`, no read/wait pairs.
+        let a = agent_prompt_args("ag", "/wayfinder abc");
+        assert_eq!(
+            a,
+            vec![
+                "agent".to_string(),
+                "prompt".to_string(),
+                "ag".to_string(),
+                "/wayfinder abc".to_string(),
+            ]
         );
         assert_eq!(
-            sends.get(),
-            PROMPT_ATTEMPTS,
-            "retries stop at PROMPT_ATTEMPTS"
+            a.iter().filter(|s| s.as_str() == "prompt").count(),
+            1,
+            "a delivery must send exactly one prompt"
         );
     }
 
