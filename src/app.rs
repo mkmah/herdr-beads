@@ -5,6 +5,7 @@ use crate::bd;
 use crate::bd::types::Bead;
 use crate::config::Config;
 use crate::form::CreateForm;
+use crate::frontier::{self, Kind};
 use crate::input::{Input, InputKind};
 use crate::model::{status_rank, Mode, Scope, SortKey, View, STATUS_ORDER};
 use ratatui::layout::Rect;
@@ -40,6 +41,12 @@ pub struct App {
     pub selected: Option<String>,
     pub collapsed: HashSet<String>,
     pub show_closed: bool,
+    /// Frontier-local view state, kept strictly apart from the app-global
+    /// `show_closed` / `collapsed` used by List/Table/Kanban:
+    ///   • `frontier_collapsed` — map ids whose frontier children are folded,
+    ///   • `frontier_show_done` — a local show of the done/blocked fold.
+    pub frontier_collapsed: HashSet<String>,
+    pub frontier_show_done: bool,
     pub sort: SortKey,
     pub filter: String,
     pub move_mode: bool,
@@ -65,7 +72,7 @@ impl App {
     }
 
     /// Raw state without loading bd data (used by `new` and by unit tests).
-    fn base(mode: Mode, scope: Scope) -> Self {
+    pub fn base(mode: Mode, scope: Scope) -> Self {
         App {
             mode,
             scope,
@@ -76,6 +83,8 @@ impl App {
             selected: None,
             collapsed: HashSet::new(),
             show_closed: false,
+            frontier_collapsed: HashSet::new(),
+            frontier_show_done: false,
             sort: SortKey::Status,
             filter: String::new(),
             move_mode: false,
@@ -119,7 +128,7 @@ impl App {
         self.refresh_detail();
     }
 
-    fn passes_filter(&self, b: &Bead) -> bool {
+    pub(crate) fn passes_filter(&self, b: &Bead) -> bool {
         self.filter.is_empty() || b.haystack().contains(&self.filter.to_lowercase())
     }
 
@@ -180,6 +189,33 @@ impl App {
             .collect()
     }
 
+    /// The frontier index with this view's local state applied: children of a
+    /// folded map are hidden, the done/blocked fold is present only when
+    /// `frontier_show_done` is on, and the active text filter hides non-matching
+    /// rows (a hidden map also hides its children). Pure over loaded beads.
+    pub fn frontier_visible(&self) -> Vec<frontier::Row> {
+        let rows = frontier::frontier_rows(&self.beads);
+        let pass = |id: &str| {
+            self.beads
+                .iter()
+                .find(|b| b.id == id)
+                .is_some_and(|b| self.passes_filter(b))
+        };
+        rows.into_iter()
+            .filter(|r| match r.kind {
+                Kind::Folded => self.frontier_show_done && pass(&r.id),
+                Kind::Child => {
+                    !r.map
+                        .as_deref()
+                        .is_some_and(|m| self.frontier_collapsed.contains(m))
+                        && pass(&r.id)
+                        && r.map.as_deref().is_some_and(pass)
+                }
+                _ => pass(&r.id),
+            })
+            .collect()
+    }
+
     /// Linear order for list/table navigation and selection resolution.
     pub fn flat_order(&self) -> Vec<String> {
         match self.view {
@@ -200,6 +236,8 @@ impl App {
                 }
                 v.into_iter().map(|b| b.id.clone()).collect()
             }
+            // Frontier: the visible frontier index is its own linear order.
+            View::Frontier => self.frontier_visible().into_iter().map(|r| r.id).collect(),
             _ => {
                 // List/Kanban: grouped by status, collapsed groups omit members.
                 let mut out = Vec::new();
@@ -329,10 +367,41 @@ impl App {
                 }
             }
             View::Table => {}
+            View::Frontier => {
+                // h folds the selected row's map (a map row folds itself; a
+                // child folds the map it sits under — the list's "fold the
+                // selected group" semantics); l unfolds. Nothing folds for an
+                // other/closed row.
+                let Some(id) = self.selected.clone() else {
+                    return;
+                };
+                let map_id: Option<String> = frontier::frontier_rows(&self.beads)
+                    .iter()
+                    .find(|r| r.id == id && (r.kind == Kind::Map || r.kind == Kind::Child))
+                    .and_then(|r| {
+                        if r.kind == Kind::Map {
+                            Some(id.clone())
+                        } else {
+                            r.map.clone()
+                        }
+                    });
+                let Some(map_id) = map_id else { return };
+                if dir < 0 {
+                    self.frontier_collapsed.insert(map_id);
+                    self.status_msg = "frontier: map children folded".into();
+                    self.ensure_selected();
+                } else {
+                    self.frontier_collapsed.remove(&map_id);
+                    self.status_msg = "frontier: map children shown".into();
+                }
+            }
         }
     }
 
     pub fn jump_group(&mut self, n: usize) {
+        if self.view == View::Frontier {
+            return; // status groups live in the other views; Frontier folds its own.
+        }
         let statuses = self.board_statuses();
         if let Some(s) = statuses.get(n) {
             if let Some(first) = self.ids_in(s).first() {
@@ -344,6 +413,9 @@ impl App {
 
     /// Jump to the first bead of the previous/next non-empty status group.
     pub fn jump_group_rel(&mut self, dir: i32) {
+        if self.view == View::Frontier {
+            return;
+        }
         let statuses = self.board_statuses();
         if statuses.is_empty() {
             return;
@@ -649,6 +721,19 @@ impl App {
         self.reload();
     }
 
+    /// Frontier-local toggle of the done/blocked fold. Deliberately distinct
+    /// from the app-global `show_closed` (and never reloads — the board load
+    /// already carries the closed/blocked beads).
+    pub fn toggle_frontier_done(&mut self) {
+        self.frontier_show_done = !self.frontier_show_done;
+        self.status_msg = if self.frontier_show_done {
+            "frontier: showing done/blocked".into()
+        } else {
+            "frontier: hiding done/blocked".into()
+        };
+        self.ensure_selected();
+    }
+
     pub fn set_view(&mut self, v: View) {
         self.view = v;
         self.ensure_selected();
@@ -712,5 +797,107 @@ mod tests {
         app.beads = vec![bead("a", "open")];
         assert_eq!(app.ids_in("open"), vec!["a"]);
         assert_eq!(app.ids_in("blocked"), Vec::<String>::new());
+    }
+
+    // ---- frontier view state -------------------------------------------------
+
+    const FRONTIER_JSON: &str = r#"[
+      {"id":"map-1","title":"Map One","status":"open","priority":1,"issue_type":"epic","labels":["wayfinder:map"]},
+      {"id":"m1","title":"Child One","status":"open","priority":1,"issue_type":"task","labels":["wayfinder:map"],"dependencies":[{"depends_on_id":"map-1","type":"parent-child"}]},
+      {"id":"other-1","title":"Other Work","status":"open","priority":1,"issue_type":"task"},
+      {"id":"done-1","title":"Finished","status":"closed","priority":1,"issue_type":"task"}
+    ]"#;
+
+    fn frontier_app() -> App {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = crate::bd::parse_list(FRONTIER_JSON).expect("frontier test fixture parses");
+        app.view = View::Frontier;
+        app
+    }
+
+    #[test]
+    fn frontier_flat_order_is_the_visible_index() {
+        let app = frontier_app();
+        assert_eq!(app.flat_order(), vec!["map-1", "m1", "other-1"]);
+        // Folded (closed) rows stay hidden until the local done toggle is on.
+        assert!(!app.flat_order().contains(&"done-1".to_owned()));
+    }
+
+    #[test]
+    fn frontier_done_toggle_is_local_and_keeps_global_show_closed() {
+        let mut app = frontier_app();
+        app.show_closed = true;
+        app.toggle_frontier_done();
+        assert!(app.frontier_show_done);
+        assert!(app.show_closed, "global show_closed must be untouched");
+        // Now the folded row joins the flat order.
+        assert!(app.flat_order().contains(&"done-1".to_owned()));
+        // Toggling again hides it, still without touching the global flag.
+        app.toggle_frontier_done();
+        assert!(!app.frontier_show_done);
+        assert!(app.show_closed);
+        assert!(!app.flat_order().contains(&"done-1".to_owned()));
+    }
+
+    #[test]
+    fn frontier_h_folds_selected_map_children_and_l_unfolds() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.nav_horiz(-1); // h
+        assert!(app.frontier_collapsed.contains("map-1"));
+        assert!(!app.flat_order().contains(&"m1".to_owned()));
+        app.nav_horiz(1); // l
+        assert!(!app.frontier_collapsed.contains("map-1"));
+        assert!(app.flat_order().contains(&"m1".to_owned()));
+    }
+
+    #[test]
+    fn frontier_folding_moves_selection_off_hidden_children() {
+        let mut app = frontier_app();
+        app.selected = Some("m1".into()); // a child about to be hidden
+        app.nav_horiz(-1);
+        assert!(app.frontier_collapsed.contains("map-1"));
+        assert_ne!(app.selected.as_deref(), Some("m1"));
+        assert!(app.flat_order().contains(&app.selected.clone().unwrap()));
+    }
+
+    #[test]
+    fn frontier_filter_hides_non_matching_rows_and_orphaned_children() {
+        let mut app = frontier_app();
+        app.filter = "one".into();
+        // "one" matches the map and its child; "other-1" (Other Work) and the
+        // closed bead don't.
+        assert_eq!(app.flat_order(), vec!["map-1", "m1"]);
+        // Filtering the map away also hides its children (no orphans).
+        app.filter = "other".into();
+        assert_eq!(app.flat_order(), vec!["other-1"]);
+    }
+
+    #[test]
+    fn frontier_ignores_status_group_jumps() {
+        let mut app = frontier_app();
+        app.select("other-1".into());
+        app.jump_group(0);
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+        app.jump_group_rel(-1);
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+    }
+
+    #[test]
+    fn ui_renders_four_tabs_including_frontier() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = frontier_app();
+        let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for tab in ["List", "Table", "Kanban", "Frontier"] {
+            assert!(text.contains(tab), "activity bar missing {tab}");
+        }
     }
 }

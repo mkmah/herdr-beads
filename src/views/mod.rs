@@ -3,6 +3,7 @@
 //! view via scroll, and paints a selection/move-mode highlight bar.
 
 pub mod detail;
+pub mod frontier;
 pub mod kanban;
 pub mod list;
 pub mod table;

@@ -62,16 +62,20 @@ pub enum View {
     List,
     Table,
     Kanban,
+    /// The frontier index (maps → frontier children → other ready → done/
+    /// blocked), rendered from the same loaded beads as the other views.
+    Frontier,
 }
 
 impl View {
-    pub const ALL: [View; 3] = [View::List, View::Table, View::Kanban];
+    pub const ALL: [View; 4] = [View::List, View::Table, View::Kanban, View::Frontier];
 
     pub fn title(self) -> &'static str {
         match self {
             View::List => "List",
             View::Table => "Table",
             View::Kanban => "Kanban",
+            View::Frontier => "Frontier",
         }
     }
 
@@ -79,15 +83,17 @@ impl View {
         match self {
             View::List => View::Table,
             View::Table => View::Kanban,
-            View::Kanban => View::List,
+            View::Kanban => View::Frontier,
+            View::Frontier => View::List,
         }
     }
 
     pub fn prev(self) -> View {
         match self {
-            View::List => View::Kanban,
+            View::List => View::Frontier,
             View::Table => View::List,
             View::Kanban => View::Table,
+            View::Frontier => View::Kanban,
         }
     }
 }
@@ -111,6 +117,24 @@ impl Scope {
             Scope::Repo => Scope::Global,
             Scope::Global => Scope::Repo,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_cycles_through_all_four_views() {
+        assert_eq!(View::ALL.len(), 4);
+        // BackTab wraps through Frontier in reverse.
+        assert_eq!(View::List.prev(), View::Frontier);
+        assert_eq!(View::Frontier.prev(), View::Kanban);
+        assert_eq!(View::Kanban.prev(), View::Table);
+        assert_eq!(View::Table.prev(), View::List);
+        // Tab reaches every view then wraps.
+        assert_eq!(View::Frontier.next(), View::List);
+        assert_eq!(View::Kanban.next(), View::Frontier);
     }
 }
 

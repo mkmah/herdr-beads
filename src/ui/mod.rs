@@ -64,5 +64,6 @@ fn render_view(f: &mut Frame, area: Rect, app: &mut App) {
         View::List => views::list::render(f, area, app),
         View::Table => views::table::render(f, area, app),
         View::Kanban => views::kanban::render(f, area, app),
+        View::Frontier => views::frontier::render(f, area, app),
     }
 }

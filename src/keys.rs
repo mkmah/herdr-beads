@@ -8,11 +8,14 @@ use ratatui::layout::Rect;
 
 pub fn help_lines() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("K / Tab", "cycle view (List / Table / Kanban)"),
+        ("K / Tab", "cycle view (List / Table / Kanban / Frontier)"),
         ("j k ↑ ↓", "move selection"),
-        ("h l ← →", "kanban: change column · list: collapse/expand"),
-        ("1-9", "jump to status group N"),
-        ("[ ]", "jump to prev / next status group"),
+        (
+            "h l ← →",
+            "kanban: column · list: collapse/expand · frontier: fold map's children",
+        ),
+        ("1-9", "jump to status group N (not in Frontier)"),
+        ("[ ]", "jump to prev / next status group (not in Frontier)"),
         ("Enter", "open detail"),
         ("d", "toggle detail pane / modal"),
         ("v", "move mode: then h/l retags status"),
@@ -31,7 +34,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("o", "table: cycle sort (status/priority/changed)"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
-        ("C", "toggle showing closed"),
+        ("C", "toggle closed (Frontier: local done/blocked section)"),
         ("r", "refresh from bd"),
         ("f", "zoom pane fullscreen (toggle)"),
         ("? ", "this help"),
@@ -210,7 +213,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
         KeyCode::Char('/') => app.open_input(InputKind::Filter),
         KeyCode::Char('g') => app.toggle_scope(),
-        KeyCode::Char('C') => app.toggle_closed(),
+        KeyCode::Char('C') => {
+            if app.view == View::Frontier {
+                // Frontier-local done/blocked section; never the global toggle.
+                app.toggle_frontier_done();
+            } else {
+                app.toggle_closed();
+            }
+        }
         KeyCode::Char('r') => app.reload(),
         KeyCode::Char('f') => app.toggle_zoom(),
         _ => {}

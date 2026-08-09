@@ -92,6 +92,8 @@ pub fn render_activity_bar(f: &mut Frame, area: Rect, app: &mut App) {
 pub fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let hint = if app.move_mode {
         "MOVE: h/l retag · v/Esc exit"
+    } else if app.view == View::Frontier {
+        "K view · j/k move · h fold map · Enter detail · C done/blocked · ? help"
     } else {
         "K view · j/k move · v move-mode · c claim · x close · a new · / filter · g scope · ? help"
     };
