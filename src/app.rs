@@ -3,6 +3,7 @@
 
 use crate::bd;
 use crate::bd::types::Bead;
+use crate::config::Config;
 use crate::form::CreateForm;
 use crate::input::{Input, InputKind};
 use crate::model::{status_rank, Mode, Scope, SortKey, View, STATUS_ORDER};
@@ -27,6 +28,9 @@ pub struct App {
     #[allow(dead_code)]
     pub mode: Mode,
     pub scope: Scope,
+    /// Effective launch config from .beads/herdr-beads.toml (defaults when
+    /// absent). Read once at startup; consumed by the Frontier launch picker.
+    pub config: Config,
     pub view: View,
     pub beads: Vec<Bead>,
     /// Beads bd currently reports as blocked (open but with an active blocker).
@@ -53,8 +57,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mode: Mode, scope: Scope) -> Self {
+    pub fn new(mode: Mode, scope: Scope, config: Config) -> Self {
         let mut app = Self::base(mode, scope);
+        app.config = config;
         app.reload();
         app
     }
@@ -64,6 +69,7 @@ impl App {
         App {
             mode,
             scope,
+            config: Config::default(),
             view: mode.default_view(),
             beads: Vec::new(),
             blocked: HashSet::new(),

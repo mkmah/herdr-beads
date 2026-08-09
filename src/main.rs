@@ -3,6 +3,7 @@
 
 mod app;
 mod bd;
+mod config;
 mod form;
 mod input;
 mod keys;
@@ -116,6 +117,11 @@ fn main() -> Result<()> {
 
     apply_working_dir();
 
+    // Optional .beads/herdr-beads.toml read from the repo root (after the cwd
+    // resolution above). Absent file = documented defaults; an invalid file is
+    // a loud startup error, never a silent fallback.
+    let config = config::Config::from_root(std::path::Path::new("."))?;
+
     if selftest {
         return selftest::run(scope);
     }
@@ -135,7 +141,7 @@ fn main() -> Result<()> {
     )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
 
-    let res = run_app(&mut terminal, App::new(mode, scope));
+    let res = run_app(&mut terminal, App::new(mode, scope, config));
 
     disable_raw_mode()?;
     execute!(
