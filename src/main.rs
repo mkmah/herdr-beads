@@ -28,6 +28,7 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::Terminal;
 use std::io;
+use std::time::Duration;
 
 fn parse_args() -> (Mode, Scope, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -161,18 +162,18 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> Result<()>
 where
     <B as Backend>::Error: Send + Sync + 'static,
 {
-    loop {
+    // Whether a launch is in flight: keep redrawing and polling the event
+    // loop so a background launch's completion is noticed promptly (a focused
+    // launch closes the board) rather than only on the next keypress.
+    while !app.should_quit {
         terminal.draw(|f| ui::render(f, &mut app))?;
-        if app.should_quit {
-            break;
-        }
-        match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => keys::handle_key(&mut app, k),
-            Event::Mouse(m) => keys::handle_mouse(&mut app, m),
-            _ => {}
-        }
-        if app.should_quit {
-            break;
+        app.poll_launch();
+        if event::poll(Duration::from_millis(120))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => keys::handle_key(&mut app, k),
+                Event::Mouse(m) => keys::handle_mouse(&mut app, m),
+                _ => {}
+            }
         }
     }
     Ok(())

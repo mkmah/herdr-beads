@@ -94,7 +94,7 @@ pub fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let hint = if app.move_mode {
         "MOVE: h/l retag · v/Esc exit"
     } else if app.view == View::Frontier {
-        "K view · j/k move · h fold map · Enter detail · C done/blocked · ? help"
+        "Space / L launch · j/k move · h fold · Enter detail · C done/blocked · ? help"
     } else {
         "K view · j/k move · v move-mode · c claim · x close · a new · / filter · g scope · ? help"
     };
@@ -273,10 +273,11 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
     );
 }
 
-/// The Frontier launch picker modal: agent (dropdown) + surface (chips) fields,
-/// a wrapped read-only command preview, and a clickable [Copy] footer button
-/// (also `y`). Mouse hit rects for the picker's own controls are recorded in
-/// `hits`.
+/// The Frontier launch picker modal: the row id in the title, agent dropdown
+/// and surface chips, the wrapped command preview with the copy chip right
+/// beside the command text (no detached footer button), and a footer spelling
+/// out Enter (focused) vs Shift+Enter (keep board focus) vs Esc. Mouse hit
+/// rects for the picker's interactive bits are recorded in `hits`.
 pub fn render_launch_picker(
     f: &mut Frame,
     area: Rect,
@@ -285,7 +286,7 @@ pub fn render_launch_picker(
     picker: &crate::launch::LaunchPicker,
 ) {
     use crate::launch::{preview_lines, FIELD_AGENT, FIELD_SURFACE};
-    let rect = centered_rect(70, 46, area);
+    let rect = centered_rect(72, 54, area);
     let inner = Rect::new(
         rect.x + 1,
         rect.y + 1,
@@ -297,13 +298,18 @@ pub fn render_launch_picker(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::MAUVE))
-        .title(" Launch - Tab/↓ field · ←→ cycle · Enter launch · Esc cancel ")
+        .title(format!(
+            " Launch · {} · enter: focus · shift+enter: keep · esc: cancel ",
+            picker.id
+        ))
         .style(Style::default().bg(Color::Reset));
     f.render_widget(block, rect);
 
     let label_style = |i: u8| {
         if i == picker.field {
-            Style::default().fg(theme::MAUVE).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme::MAUVE)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme::OVERLAY1)
         }
@@ -313,21 +319,37 @@ pub fn render_launch_picker(
     let mut y = inner.y;
 
     // Row 0: Agent — the chosen option plus a ▾ toggle (opens the dropdown).
-    f.buffer_mut().set_string(inner.x, y, "  Agent", label_style(FIELD_AGENT));
-    f.buffer_mut().set_string(val_x, y, picker.agent(config), Style::default().fg(theme::MAUVE));
-    let toggle_rect = Rect::new(val_x + picker.agent(config).chars().count() as u16 + 1, y, 3, 1);
+    f.buffer_mut()
+        .set_string(inner.x, y, "  Agent", label_style(FIELD_AGENT));
+    f.buffer_mut().set_string(
+        val_x,
+        y,
+        picker.agent(config),
+        Style::default().fg(theme::MAUVE),
+    );
+    let toggle_rect = Rect::new(
+        val_x + picker.agent(config).chars().count() as u16 + 1,
+        y,
+        3,
+        1,
+    );
     f.buffer_mut().set_string(
         toggle_rect.x,
         toggle_rect.y,
         "▾",
-        Style::default().fg(if picker.agent_popover { theme::YELLOW } else { theme::OVERLAY1 }),
+        Style::default().fg(if picker.agent_popover {
+            theme::YELLOW
+        } else {
+            theme::OVERLAY1
+        }),
     );
     hits.agent_popover_toggle = Some(toggle_rect);
     y += 1;
 
     // Row 1: Surface — two toggle chips, active highlighted; each recorded for
     // a chip click.
-    f.buffer_mut().set_string(inner.x, y, "  Surface", label_style(FIELD_SURFACE));
+    f.buffer_mut()
+        .set_string(inner.x, y, "  Surface", label_style(FIELD_SURFACE));
     let mut x = val_x;
     for s in Surface::all() {
         let active = picker.surface == s;
@@ -340,7 +362,11 @@ pub fn render_launch_picker(
             w.into(),
             Style::default()
                 .fg(if active { theme::TEXT } else { theme::OVERLAY0 })
-                .bg(if active { theme::MAUVE } else { theme::SURFACE1 })
+                .bg(if active {
+                    theme::MAUVE
+                } else {
+                    theme::SURFACE1
+                })
                 .add_modifier(Modifier::BOLD),
         );
         hits.surface_chips.push((s, chip));
@@ -368,58 +394,70 @@ pub fn render_launch_picker(
     }
     y += 1;
 
-    // Pane is only wired in the launch-polish ticket: surface the limitation
-    // so the user isn't surprised by the loud error on Enter.
-    if picker.surface == Surface::Pane {
-        f.buffer_mut().set_string(
-            inner.x,
-            y,
-            "  pane isn't wired up yet — the launch-polish ticket adds split panes; choosing tab or seeing the error on Enter",
-            Style::default().fg(theme::YELLOW),
-        );
-        y += 2;
-    }
-
-    // Command preview: 2–3 wrapped lines, accent-coloured, truncated with ….
-    f.buffer_mut().set_string(
-        inner.x,
-        y,
-        format!("  {} · Command", if picker.map_row { "map row" } else { "ticket row" }),
-        Style::default().fg(theme::OVERLAY1),
-    );
-    y += 1;
-    let preview_w = (inner.width.saturating_sub(2) as usize).max(8);
-    for l in preview_lines(&picker.command, preview_w, 3) {
-        f.buffer_mut().set_string(inner.x, y, &l, Style::default().fg(theme::YELLOW));
-        y += 1;
-    }
-    y += 1;
-
-    f.buffer_mut().set_string(inner.x, y, " Enter", Style::default().fg(theme::MAUVE));
-    f.buffer_mut().set_string(
-        inner.x + 7,
-        y,
-        format!("launch into a new {} · y: copy · Esc: cancel", picker.surface_label()),
-        Style::default().fg(theme::SUBTEXT),
-    );
-
-    // Footer: a [Copy] button (clickable) with the y-hint beside it.
-    let footer_y = rect.y + rect.height - 2;
-    let copy_area = Rect::new(rect.x + (rect.width / 2).saturating_sub(6), footer_y, 8, 1);
+    // Command block: the exact command text on one accent line, with the copy
+    // chip right beside it — the text it would copy, not a detached footer.
+    let preview = preview_lines(&picker.command, inner.width.saturating_sub(12) as usize, 1);
+    let line = preview.first().map(String::as_str).unwrap_or("");
+    f.buffer_mut()
+        .set_string(inner.x, y, line, Style::default().fg(theme::YELLOW));
+    let copy_area = Rect::new(inner.x + inner.width.saturating_sub(10), y, 9, 1);
     f.buffer_mut().set_stringn(
         copy_area.x,
         copy_area.y,
-        "[ Copy ]",
+        " [copy] ",
         copy_area.width.into(),
-        Style::default().fg(Color::Black).bg(theme::MAUVE).add_modifier(Modifier::BOLD),
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" y / ", Style::default().fg(theme::MAUVE)),
-        ])),
-        Rect::new(rect.x + 2, footer_y, 6, 1),
+        Style::default()
+            .fg(Color::Black)
+            .bg(theme::MAUVE)
+            .add_modifier(Modifier::BOLD),
     );
     hits.copy_button = Some(copy_area);
+    y += 2;
+
+    // Footer: the two launch variants + Esc. Enter submits focused (the new
+    // tab/pane takes the focus and the board closes); Shift+Enter submits
+    // keep-focus (the board stays open).
+    let row_kind = if picker.map_row {
+        "map row"
+    } else {
+        "ticket row"
+    };
+    f.buffer_mut().set_string(
+        inner.x,
+        y,
+        format!(
+            "  {row_kind} · into a new {} · copy handy at [copy]",
+            picker.surface_label()
+        ),
+        Style::default().fg(theme::OVERLAY1),
+    );
+    y += 1;
+    f.buffer_mut()
+        .set_string(inner.x, y, "  Enter", Style::default().fg(theme::MAUVE));
+    f.buffer_mut().set_string(
+        inner.x + 9,
+        y,
+        "launch into a new tab/pane & focus it",
+        Style::default().fg(theme::SUBTEXT),
+    );
+    y += 1;
+    f.buffer_mut()
+        .set_string(inner.x, y, "Shift+Enter", Style::default().fg(theme::MAUVE));
+    f.buffer_mut().set_string(
+        inner.x + 13,
+        y,
+        "launch into a new tab/pane, keep the board",
+        Style::default().fg(theme::SUBTEXT),
+    );
+    y += 1;
+    f.buffer_mut()
+        .set_string(inner.x, y, "  Esc", Style::default().fg(theme::MAUVE));
+    f.buffer_mut().set_string(
+        inner.x + 9,
+        y,
+        "cancel",
+        Style::default().fg(theme::SUBTEXT),
+    );
 }
 
 /// Status picker overlay: board statuses numbered 1-9 for a one-key retag.

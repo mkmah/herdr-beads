@@ -13,6 +13,15 @@ use crate::model::{status_rank, Mode, Scope, SortKey, View, STATUS_ORDER};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 
+/// An in-flight herdr launch, owned by the event loop's background thread.
+/// `rx` receives the launch result; `focus` and `id` decide what the board
+/// does when it lands (closing the board on a focused launch, and status).
+pub struct LaunchPending {
+    pub rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub id: String,
+    pub focus: bool,
+}
+
 /// Rects used during render for mouse hit-testing.
 #[derive(Default)]
 pub struct Hits {
@@ -73,6 +82,9 @@ pub struct App {
     /// The Frontier launch picker (open when a launch is in flight). It is a
     /// modal over the whole app, like `create_form`.
     pub launch_picker: Option<LaunchPicker>,
+    /// An in-flight launch: run on a background thread so the board never
+    /// blocks on herdr; `poll_launch` drains it each event-loop tick.
+    pub launch_pending: Option<LaunchPending>,
     pub show_help: bool,
     /// When true, digits 1-9 set the selected bead's status (see `pick_status`).
     pub status_pick: bool,
@@ -112,6 +124,7 @@ impl App {
             input: None,
             create_form: None,
             launch_picker: None,
+            launch_pending: None,
             show_help: false,
             status_pick: false,
             status_msg: String::new(),
@@ -653,19 +666,15 @@ impl App {
     /// The selected row's launch kind, when it is a READY frontier row: a map
     /// row (wayfinder) or a ticket row (implement). Only ready rows — rows the
     /// frontier shows as takeable work, not the folded done/blocked section —
-    /// can be launched. The single source of "is this row launchable?" for both
-    /// the picker-open and immediate-launch paths.
+    /// can be launched. The single source of "is this row launchable?".
     fn ready_launch_row(&self) -> Option<(String, bool)> {
         if self.view != View::Frontier {
             return None;
         }
         let id = self.selected.as_ref()?;
-        let row = self
-            .frontier_visible()
-            .into_iter()
-            .find(|r| r.id == *id)?;
+        let row = self.frontier_visible().into_iter().find(|r| r.id == *id)?;
         if row.kind == Kind::Folded {
-            // A done/blocked row is not ready work: Space does nothing.
+            // A done/blocked row is not ready work: the launch key does nothing.
             return None;
         }
         Some((id.clone(), row.kind == Kind::Map))
@@ -674,7 +683,8 @@ impl App {
     /// Open the Frontier launch picker for the selected row, pre-filled from
     /// the launch config. The row's kind decides the command template: a map
     /// row launches wayfinder, anything else launches implement. Only ready
-    /// frontier rows open the picker; Space on a folded/other-view row no-ops.
+    /// frontier rows open the picker; the launch keys on a folded/other-view
+    /// row no-op.
     pub fn open_launch_picker(&mut self) {
         let Some((id, map_row)) = self.ready_launch_row() else {
             return;
@@ -687,22 +697,49 @@ impl App {
         self.launch_picker = None;
     }
 
-    /// Submit the launch picker: send the exact chosen command to a fresh tab
-    /// (or the requested surface) via herdr. On failure the picker stays open so
-    /// the choice can be re-tried or changed.
-    pub fn submit_launch_picker(&mut self) {
+    /// Submit the launch picker on a background thread so the board never
+    /// blocks on herdr (the launch protocol can wait on the agent for a while).
+    /// `focus` decides the launch variant: Enter focuses the new tab/pane and
+    /// the board closes once the launch lands; Shift+Enter keeps the board's
+    /// focus so it stays open. Either way the picker closes right away.
+    pub fn submit_launch_picker(&mut self, focus: bool) {
         let Some(p) = self.launch_picker.clone() else {
             return;
         };
-        let plan = p.plan(&self.config, &launcher::default_cwd());
-        match launcher::launch(&plan) {
-            Ok(()) => {
-                self.launch_picker = None;
-                self.status_msg = format!("launched {} as {}", p.id, plan.agent);
+        let plan = p.plan(&self.config, &launcher::default_cwd(), focus);
+        let id = plan.label.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let _ = tx.send(launcher::launch(&plan).map_err(|e| e.to_string()));
+        });
+        self.launch_picker = None;
+        self.launch_pending = Some(LaunchPending {
+            rx,
+            id: id.clone(),
+            focus,
+        });
+        self.status_msg = format!("launching {}", id);
+    }
+
+    /// Poll the in-flight launch (called from the event loop each tick). The
+    /// herdr work runs on its own thread so the board stays responsive. When
+    /// the launch lands: a focused launch closes the board (the new tab/pane
+    /// has the attention); a keep-focus launch just reports back.
+    pub fn poll_launch(&mut self) {
+        let Some(pend) = self.launch_pending.take() else {
+            return;
+        };
+        match pend.rx.try_recv() {
+            Ok(Ok(())) => {
+                if pend.focus {
+                    self.should_quit = true;
+                    self.status_msg = format!("launched {} — closing", pend.id);
+                } else {
+                    self.status_msg = format!("launched {}", pend.id);
+                }
             }
-            Err(e) => {
-                self.status_msg = format!("herdr error: {e}");
-            }
+            Ok(Err(e)) => self.status_msg = format!("herdr error: {e}"),
+            Err(_) => self.launch_pending = Some(pend),
         }
     }
 
@@ -714,27 +751,6 @@ impl App {
         match launcher::copy_command(&p.command) {
             Ok(()) => self.status_msg = "command copied".into(),
             Err(e) => self.status_msg = format!("copy error: {e}"),
-        }
-    }
-
-    /// The launch key (Space): on a ready frontier row, if the config asks,
-    /// open the picker for review; otherwise launch immediately with the
-    /// default agent and surface. Non-ready rows and other views do nothing.
-    pub fn launch_selected(&mut self) {
-        if self.launch_picker.is_some() {
-            return;
-        }
-        if self.config.launch.ask {
-            self.open_launch_picker();
-        } else if let Some((id, map_row)) = self.ready_launch_row() {
-            // Build a throwaway picker purely to reuse `plan()` (the single
-            // LaunchPlan builder) for the immediate-launch path.
-            let p = LaunchPicker::new(&self.config, &id, map_row);
-            let plan = p.plan(&self.config, &launcher::default_cwd());
-            match launcher::launch(&plan) {
-                Ok(()) => self.status_msg = format!("launched {id}"),
-                Err(e) => self.status_msg = format!("herdr error: {e}"),
-            }
         }
     }
 
@@ -1032,7 +1048,11 @@ mod tests {
         app.open_launch_picker();
         let p = app.launch_picker.as_ref().unwrap();
         assert!(!p.map_row);
-        assert!(p.command.starts_with("/implement m1."), "got: {}", p.command);
+        assert!(
+            p.command.starts_with("/implement m1."),
+            "got: {}",
+            p.command
+        );
     }
 
     #[test]
@@ -1042,15 +1062,18 @@ mod tests {
         let mut app = frontier_app();
         app.toggle_frontier_done();
         app.select("done-1".into());
-        app.launch_selected();
+        app.open_launch_picker();
         assert!(app.launch_picker.is_none(), "closed rows must not launch");
 
         // Outside the Frontier view there is no launch key at all.
         let mut app = frontier_app();
         app.view = View::List;
         app.select("map-1".into());
-        app.launch_selected();
-        assert!(app.launch_picker.is_none(), "Space on other views must no-op");
+        app.open_launch_picker();
+        assert!(
+            app.launch_picker.is_none(),
+            "Space on other views must no-op"
+        );
     }
 
     #[test]
@@ -1078,7 +1101,7 @@ mod tests {
         // submit would shell out; we instead assert the picker builds the plan
         // exactly as `submit` would (the shared `plan()` builder).
         let p = app.launch_picker.clone().unwrap();
-        let plan = p.plan(&app.config, ".");
+        let plan = p.plan(&app.config, ".", true);
         assert_eq!(plan.agent, "claude");
         assert_eq!(plan.command, "/wayfinder map-1");
         assert_eq!(format!("{:?}", plan.surface), "Pane");
@@ -1114,28 +1137,67 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("/wayfinder map-1"), "command preview missing");
-        assert!(text.contains("[ Copy ]"), "copy button missing");
+        assert!(text.contains(" [copy] "), "copy button missing");
         assert!(text.contains("claude"), "agent dropdown option missing");
-        assert!(app.hits.copy_button.is_some(), "copy hit-rect must be recorded");
-        assert!(app.hits.agent_options.len() == 2, "agent options must be clickable");
-        assert!(!app.hits.surface_chips.is_empty(), "surface chips must be clickable");
+        assert!(
+            app.hits.copy_button.is_some(),
+            "copy hit-rect must be recorded"
+        );
+        assert!(
+            app.hits.agent_options.len() == 2,
+            "agent options must be clickable"
+        );
+        assert!(
+            !app.hits.surface_chips.is_empty(),
+            "surface chips must be clickable"
+        );
     }
 
     #[test]
-    fn surface_chip_click_and_copy_offset_when_pane_remains_loud() {
+    fn surface_chip_click_and_copy_offset_when_pane_launches_pane_split() {
         let mut app = frontier_app();
         app.select("map-1".into());
         app.open_launch_picker();
-        // Pane choice is offered but known-unwired: the launcher errors loudly
-        // and the picker stays open.
+        // Pane is wired: the plan carries the pane surface and, by default, focus.
         let p = app.launch_picker.as_mut().unwrap();
         p.surface = Surface::Pane;
         assert_eq!(p.surface_label(), "pane");
-        let err = launcher::launch(&p.plan(&app.config, "."))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("pane"), "got: {err}");
-        assert!(app.launch_picker.is_some());
+        let plan = p.plan(&app.config, ".", true);
+        assert_eq!(plan.surface, Surface::Pane);
+        assert!(plan.focus, "Enter launches must take focus");
+        assert!(
+            app.launch_picker.is_some(),
+            "picker stays open pending submit"
+        );
+    }
+
+    #[test]
+    fn keep_focus_plan_passess_no_focus_to_the_launched_tab_or_pane() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        let p = app.launch_picker.clone().unwrap();
+        let plan = p.plan(&app.config, ".", false);
+        assert!(
+            !plan.focus,
+            "keep-focus plan must pass --no-focus to the tab/pane"
+        );
+    }
+
+    #[test]
+    fn focused_vs_keep_focus_launch_differ_only_in_focus_flag() {
+        // Both launch keys build identical plans (agent/surface/command); they
+        // differ only in the focus flag. Tested without shelling (unit scope).
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        let p = app.launch_picker.clone().unwrap();
+        let focused = p.plan(&app.config, ".", true);
+        let keep = p.plan(&app.config, ".", false);
+        assert!(focused.focus && !keep.focus);
+        assert_eq!(focused.command, keep.command);
+        assert_eq!(focused.agent, keep.agent);
+        assert_eq!(focused.surface, keep.surface);
     }
 
     #[test]

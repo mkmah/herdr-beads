@@ -17,7 +17,11 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("1-9", "jump to status group N (not in Frontier)"),
         ("[ ]", "jump to prev / next status group (not in Frontier)"),
         ("Enter", "open detail"),
-        ("Space", "launch selected row (agent picker when ask = true)"),
+        ("Space / L", "frontier: open the launch picker"),
+        (
+            "Enter · Shift+Enter",
+            "in the launch picker: launch focused / keep the board (Esc cancels)",
+        ),
         ("d", "toggle detail pane / modal"),
         ("v", "move mode: then h/l retags status"),
         ("c", "claim (in_progress + assign you)"),
@@ -143,11 +147,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     if app.launch_picker.is_some() {
         // Esc first closes an open agent dropdown; a second Esc cancels.
         if key.code == KeyCode::Esc {
-            if app
-                .launch_picker
-                .as_ref()
-                .is_some_and(|p| p.agent_popover)
-            {
+            if app.launch_picker.as_ref().is_some_and(|p| p.agent_popover) {
                 if let Some(p) = app.launch_picker.as_mut() {
                     p.agent_popover = false;
                 }
@@ -157,7 +157,13 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         match key.code {
-            KeyCode::Enter => app.submit_launch_picker(),
+            // Enter submits focused; Shift+Enter launches keep-focus.
+            KeyCode::Enter => {
+                let focus = !key
+                    .modifiers
+                    .contains(ratatui::crossterm::event::KeyModifiers::SHIFT);
+                app.submit_launch_picker(focus);
+            }
             KeyCode::Tab | KeyCode::Down => {
                 if let Some(p) = app.launch_picker.as_mut() {
                     p.next_field();
@@ -304,7 +310,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') => app.reload(),
         KeyCode::Char('f') => app.toggle_zoom(),
-        KeyCode::Char(' ') => app.launch_selected(),
+        KeyCode::Char(' ') => app.open_launch_picker(),
+        KeyCode::Char('L') => app.open_launch_picker(),
         _ => {}
     }
 }

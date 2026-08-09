@@ -1,7 +1,8 @@
 //! The launch picker: two fields (Agent, then Surface) pre-filled from the
 //! launch config, mirroring the edit form's navigation (Tab/ArrowDown next
-//! field, Shift+Tab/ArrowUp previous, Left/Right cycle choices, Enter
-//! launches, Esc cancels with no side effect).
+//! field, Shift+Tab/ArrowUp previous, Left/Right cycle choices). Enter
+//! launches the pick — focused on the new tab/pane — and Shift+Enter launches
+//! without stealing the board's focus. Esc cancels with no side effect.
 //!
 //! Purely a state model over the config and a row: it computes the exact
 //! command text, tracks the chosen agent and surface, and is fully testable
@@ -92,14 +93,17 @@ impl LaunchPicker {
     }
 
     /// Build the ready-to-send launch plan for this picker. The single place
-    /// a picker becomes a `LaunchPlan`; the app and its tests share it.
-    pub fn plan(&self, config: &Config, cwd: &str) -> crate::launcher::LaunchPlan {
+    /// a picker becomes a `LaunchPlan`; the app and its tests share it. `focus`
+    /// is chosen at submit time: Enter launches focused, Shift+Enter keeps the
+    /// board in focus.
+    pub fn plan(&self, config: &Config, cwd: &str, focus: bool) -> crate::launcher::LaunchPlan {
         crate::launcher::LaunchPlan {
             cwd: cwd.to_string(),
             label: self.id.clone(),
             agent: self.agent(config).to_string(),
             command: self.command.clone(),
             surface: self.surface,
+            focus,
         }
     }
 
@@ -140,11 +144,9 @@ pub fn preview_lines(text: &str, width: usize, max_lines: usize) -> Vec<String> 
             word.to_string()
         };
         // Fit onto the current last line while it has room.
-        let fit = out
-            .last()
-            .is_some_and(|l| {
-                !l.ends_with('…') && l.chars().count() + 1 + unit.chars().count() <= width
-            });
+        let fit = out.last().is_some_and(|l| {
+            !l.ends_with('…') && l.chars().count() + 1 + unit.chars().count() <= width
+        });
         if fit {
             let l = out.last_mut().unwrap();
             l.push(' ');
@@ -193,10 +195,8 @@ mod tests {
 
     #[test]
     fn custom_config_prefills_custom_defaults() {
-        let c = Config::parse(
-            "[agent]\ndefault = \"claude\"\n[launch]\nsurface = \"pane\"\nask = false",
-        )
-        .unwrap();
+        let c =
+            Config::parse("[agent]\ndefault = \"claude\"\n[launch]\nsurface = \"pane\"").unwrap();
         let picker = LaunchPicker::new(&c, "abc", true);
         assert_eq!(picker.agent(&c), "claude");
         assert_eq!(picker.surface_label(), "pane");

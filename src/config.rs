@@ -4,8 +4,10 @@
 //!
 //! Validation is loud: an unknown `[launch].surface`, an `[agent].default` not
 //! listed in `[agent].options`, or any out-of-schema key aborts startup with a
-//! clear message rather than silently falling back. The effective config is
-//! what the launch picker uses.
+//! clear message rather than silently falling back. The one exception is the
+//! legacy `[launch].ask` toggle — launch is always via the picker now, but the
+//! key is still accepted so pre-existing config files keep loading. The
+//! effective config is what the launch picker uses.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -42,7 +44,7 @@ impl Surface {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Agent {
-    /// Agent used when `ask = false`, and the picker's initial selection.
+    /// The agent the launch picker starts with.
     pub default: String,
     /// The agents offered in the launch picker.
     pub options: Vec<String>,
@@ -51,9 +53,6 @@ pub struct Agent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub surface: Surface,
-    /// true -> show the launch picker before spawning; false -> launch
-    /// immediately with the default agent + surface.
-    pub ask: bool,
     /// Command template for a map row; {id} becomes the map's bead id.
     pub wayfinder_text: String,
     /// Command template for a ticket row; {id} becomes the ticket's bead id.
@@ -75,7 +74,6 @@ impl Default for Config {
             },
             launch: Launch {
                 surface: Surface::Tab,
-                ask: true,
                 wayfinder_text: DEFAULT_WAYFINDER_TEXT.into(),
                 implement_text: DEFAULT_IMPLEMENT_TEXT.into(),
             },
@@ -128,7 +126,6 @@ impl Config {
 
         let launch = Launch {
             surface,
-            ask: raw.launch.ask.unwrap_or(true),
             wayfinder_text: raw
                 .launch
                 .wayfinder_text
@@ -202,9 +199,13 @@ struct RawAgent {
 #[serde(default, deny_unknown_fields)]
 struct RawLaunch {
     surface: Option<String>,
-    ask: Option<bool>,
     wayfinder_text: Option<String>,
     implement_text: Option<String>,
+    /// Legacy: the old "ask before launch" toggle. Launch is now always via the
+    /// picker, so the key is accepted-but-ignored rather than a hard startup
+    /// error — existing `.beads/herdr-beads.toml` files still carry it.
+    #[allow(dead_code)]
+    ask: Option<bool>,
 }
 
 #[cfg(test)]
@@ -218,7 +219,6 @@ mod tests {
             vec!["opencode".to_string(), "claude".to_string()]
         );
         assert_eq!(c.launch.surface, Surface::Tab);
-        assert!(c.launch.ask);
         assert_eq!(c.launch.wayfinder_text, "/wayfinder {id}");
         assert_eq!(
             c.launch.implement_text,
@@ -251,7 +251,6 @@ options = ["claude", "opencode"]
 
 [launch]
 surface = "pane"
-ask = false
 wayfinder_text = "go find {id}"
 implement_text = "build {id} please"
 "#;
@@ -262,7 +261,6 @@ implement_text = "build {id} please"
             vec!["claude".to_string(), "opencode".to_string()]
         );
         assert_eq!(c.launch.surface, Surface::Pane);
-        assert!(!c.launch.ask);
         assert_eq!(c.launch.wayfinder_text, "go find {id}");
         assert_eq!(c.launch.implement_text, "build {id} please");
     }
@@ -277,7 +275,6 @@ implement_text = "build {id} please"
             vec!["opencode".to_string(), "claude".to_string()]
         );
         assert_eq!(c.launch.surface, Surface::Tab);
-        assert!(c.launch.ask);
     }
 
     #[test]
@@ -310,6 +307,18 @@ implement_text = "build {id} please"
         assert!(!err.is_empty(), "unknown launch key must be rejected");
         let err = Config::parse("[frontier]\nx = 1").unwrap_err().to_string();
         assert!(!err.is_empty(), "unknown section must be rejected");
+    }
+
+    #[test]
+    fn legacy_ask_key_is_accepted_but_ignored() {
+        // ask was removed from the schema; a file still carrying it (from the
+        // old picker-skip behavior) must parse so existing repos keep working.
+        let c = Config::parse("[launch]\nask = true\n").unwrap();
+        assert_eq!(c.launch.surface, Surface::Tab);
+        let c = Config::parse("[launch]\nask = false\nsurface = \"pane\"\n").unwrap();
+        assert_eq!(c.launch.surface, Surface::Pane);
+        // And the launch is still via the picker regardless of ask's value.
+        assert_eq!(c.launch.wayfinder_text, "/wayfinder {id}");
     }
 
     #[test]
@@ -369,14 +378,9 @@ implement_text = "build {id} please"
             std::env::temp_dir().join(format!("herdr-beads-config-present-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".beads")).unwrap();
-        std::fs::write(
-            Config::repo_path(&root),
-            "[launch]\nsurface = \"pane\"\nask = false\n",
-        )
-        .unwrap();
+        std::fs::write(Config::repo_path(&root), "[launch]\nsurface = \"pane\"\n").unwrap();
         let c = Config::from_root(&root).unwrap();
         assert_eq!(c.launch.surface, Surface::Pane);
-        assert!(!c.launch.ask);
         assert_eq!(c.agent.default, "opencode");
     }
 }

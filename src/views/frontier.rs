@@ -197,6 +197,16 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         ids.push(Some(row.id.clone()));
     }
 
+    // Under the open tickets, a hint for the launch keys (the fold's header is
+    // "Blocked / Done" — the launch shortcuts never apply there).
+    if visible.iter().any(|r| r.kind != Kind::Folded) {
+        lines.push(Line::from(vec![Span::styled(
+            "  Space / L: launch this row · Enter: detail · h/l: fold a map",
+            Style::default().fg(theme::OVERLAY0),
+        )]));
+        ids.push(None);
+    }
+
     if visible.is_empty() {
         lines.push(Line::from(Span::styled(
             "  no ready beads - C shows this fold's done/blocked · g for global scope",
