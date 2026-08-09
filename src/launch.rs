@@ -187,10 +187,7 @@ mod tests {
         assert!(picker.map_row);
 
         let picker = LaunchPicker::new(&config(), "herdr-beads-uso.7", false);
-        assert_eq!(
-            picker.command,
-            "/implement herdr-beads-uso.7"
-        );
+        assert_eq!(picker.command, "/implement herdr-beads-uso.7");
     }
 
     #[test]

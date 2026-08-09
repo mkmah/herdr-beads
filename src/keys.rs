@@ -48,7 +48,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn hit(r: &Rect, col: u16, row: u16) -> bool {
+pub(crate) fn hit(r: &Rect, col: u16, row: u16) -> bool {
     col >= r.x
         && col < r.x.saturating_add(r.width)
         && row >= r.y
@@ -58,6 +58,11 @@ fn hit(r: &Rect, col: u16, row: u16) -> bool {
 pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
     match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if app.detail_modal {
+                // The Detail modal owns the screen: clicks on the board behind
+                // it are swallowed, mirroring the inert board keys.
+                return;
+            }
             if app.launch_picker.is_some() {
                 // The picker modal swallows row/tab clicks, but its own
                 // interactive bits respond: [Copy], the surface chips, and the
@@ -106,8 +111,8 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                 }
             }
         }
-        MouseEventKind::ScrollDown => app.nav_vert(1),
-        MouseEventKind::ScrollUp => app.nav_vert(-1),
+        MouseEventKind::ScrollDown => app.wheel_detail(1, ev.column, ev.row),
+        MouseEventKind::ScrollUp => app.wheel_detail(-1, ev.column, ev.row),
         _ => {}
     }
 }
@@ -191,6 +196,24 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    // 1d) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
+    // Home/End scroll it, Esc closes it, q quits. Every board-scoped key
+    // (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...) falls through inert.
+    if app.detail_modal {
+        match key.code {
+            KeyCode::Char('q') => app.should_quit = true,
+            KeyCode::Esc => app.close_detail(),
+            KeyCode::Char('j') | KeyCode::Down => app.scroll_modal(1),
+            KeyCode::Char('k') | KeyCode::Up => app.scroll_modal(-1),
+            KeyCode::PageDown => app.scroll_modal_pg(1),
+            KeyCode::PageUp => app.scroll_modal_pg(-1),
+            KeyCode::Home => app.scroll_modal_top(),
+            KeyCode::End => app.scroll_modal_end(),
+            _ => {}
+        }
+        return;
+    }
+
     // 2) Help overlay: any key closes it.
     if app.show_help {
         app.show_help = false;
@@ -220,12 +243,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Esc => {
             // Esc never quits (use q) - it only backs out of a layer.
+            // (The Detail modal's Esc is handled by the modal branch above.)
             if !app.filter.is_empty() {
                 app.clear_filter();
             } else if app.move_mode {
                 app.move_mode = false;
-            } else if app.detail_modal {
-                app.detail_modal = false;
             } else if app.show_detail {
                 app.show_detail = false;
             }

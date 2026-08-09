@@ -36,6 +36,14 @@ pub struct Hits {
     /// The launch picker's agent dropdown options (agent, rect); shown when the
     /// picker's agent popover is open.
     pub agent_options: Vec<(usize, Rect)>,
+    /// The side-dock Detail panel's rect (in the wide split layout); used to
+    /// route the mouse wheel to the dock instead of the board when hovered.
+    pub detail_rect: Option<Rect>,
+    /// The Detail modal's rect (when open); used to route the wheel and to
+    /// size the modal (~85 x 88% of the terminal).
+    pub modal_rect: Option<Rect>,
+    /// The Detail modal's inner content height; the page-step for PgUp/PgDn.
+    pub modal_height: u16,
 }
 
 impl Hits {
@@ -46,6 +54,9 @@ impl Hits {
         self.surface_chips.clear();
         self.agent_popover_toggle = None;
         self.agent_options.clear();
+        self.detail_rect = None;
+        self.modal_rect = None;
+        self.modal_height = 0;
     }
 }
 
@@ -77,6 +88,14 @@ pub struct App {
     pub show_detail: bool,
     pub detail_modal: bool,
     pub detail_cache: HashMap<String, Bead>,
+    /// Scroll offsets for the Detail surfaces: the modal (j/k/↑↓/PgUp/PgDn/
+    /// Home/End/wheel) and the dock (wheel only). The row offset into the
+    /// wrapped content is clamped against the rendered height per surface.
+    pub detail_modal_scroll: usize,
+    pub detail_side_scroll: usize,
+    /// The bead id the scroll offsets currently apply to; changing the
+    /// selection resets both offsets (scroll is per open, not remembered).
+    detail_scroll_id: Option<String>,
     pub input: Option<Input>,
     pub create_form: Option<CreateForm>,
     /// The Frontier launch picker (open when a launch is in flight). It is a
@@ -121,6 +140,9 @@ impl App {
             show_detail: mode == Mode::Popup,
             detail_modal: false,
             detail_cache: HashMap::new(),
+            detail_modal_scroll: 0,
+            detail_side_scroll: 0,
+            detail_scroll_id: None,
             input: None,
             create_form: None,
             launch_picker: None,
@@ -156,6 +178,7 @@ impl App {
         }
         self.blocked = bd::blocked_ids(self.scope).unwrap_or_default();
         self.detail_cache.clear();
+        self.detail_scroll_id = None;
         self.ensure_selected();
         self.refresh_detail();
     }
@@ -315,6 +338,13 @@ impl App {
     fn refresh_detail(&mut self) {
         if !(self.show_detail || self.detail_modal) {
             return;
+        }
+        // Scroll is per-open, not remembered per bead: a new selection (or a
+        // reload of the same one) restarts both surfaces at the top.
+        if self.selected.as_ref() != self.detail_scroll_id.as_ref() {
+            self.detail_scroll_id = self.selected.clone();
+            self.detail_modal_scroll = 0;
+            self.detail_side_scroll = 0;
         }
         if let Some(id) = self.selected.clone() {
             if !self.detail_cache.contains_key(&id) {
@@ -872,16 +902,77 @@ impl App {
 
     pub fn open_detail(&mut self) {
         self.detail_modal = true;
+        self.detail_modal_scroll = 0;
         self.refresh_detail();
     }
 
     pub fn toggle_detail(&mut self) {
         if self.view == View::Kanban {
             self.detail_modal = !self.detail_modal;
+            if self.detail_modal {
+                self.detail_modal_scroll = 0;
+            }
         } else {
             self.show_detail = !self.show_detail;
         }
         self.refresh_detail();
+    }
+
+    // ---------------------------------------------------------- detail scroll
+
+    /// Close the Detail modal, resetting its scroll. The board selection was
+    /// never moved by the modal, so closing always lands back where it was.
+    pub fn close_detail(&mut self) {
+        self.detail_modal = false;
+        self.detail_modal_scroll = 0;
+    }
+
+    /// Step the modal's scroll by whole wrapped rows (`delta`), clamped against
+    /// the rendered height when next drawn.
+    pub fn scroll_modal(&mut self, delta: isize) {
+        self.detail_modal_scroll = self.detail_modal_scroll.saturating_add_signed(delta);
+    }
+
+    /// Page the modal's scroll up/down by the rendered inner height.
+    pub fn scroll_modal_pg(&mut self, dir: i32) {
+        let page = if self.hits.modal_height > 0 {
+            self.hits.modal_height as isize
+        } else {
+            12 // default page before the modal has drawn once
+        };
+        self.scroll_modal(dir as isize * page);
+    }
+
+    pub fn scroll_modal_top(&mut self) {
+        self.detail_modal_scroll = 0;
+    }
+
+    /// Jump to the bottom; the exact max is clamped in render.
+    pub fn scroll_modal_end(&mut self) {
+        self.detail_modal_scroll = usize::MAX;
+    }
+
+    /// Route a mouse-wheel event: scroll the modal while it is open, the
+    /// hovered Detail dock when the dock is split beside (or floated over) the
+    /// board, and otherwise the board selection.
+    pub fn wheel_detail(&mut self, delta: i32, col: u16, row: u16) {
+        if self.detail_modal {
+            self.scroll_modal(delta as isize);
+            return;
+        }
+        let over_dock = self.show_detail
+            && self.view != View::Kanban
+            && self
+                .hits
+                .detail_rect
+                .is_some_and(|r| crate::keys::hit(&r, col, row));
+        if over_dock {
+            self.detail_side_scroll = self
+                .detail_side_scroll
+                .saturating_add_signed(delta as isize);
+            return;
+        }
+        self.nav_vert(delta);
     }
 }
 
@@ -1048,11 +1139,7 @@ mod tests {
         app.open_launch_picker();
         let p = app.launch_picker.as_ref().unwrap();
         assert!(!p.map_row);
-        assert!(
-            p.command.starts_with("/implement m1"),
-            "got: {}",
-            p.command
-        );
+        assert!(p.command.starts_with("/implement m1"), "got: {}", p.command);
     }
 
     #[test]
@@ -1214,5 +1301,308 @@ mod tests {
         );
         assert!(!app.should_quit);
         assert!(app.launch_picker.is_some());
+    }
+
+    // ---- detail modal: scroll, inert board keys, wheel ---------------------
+
+    use ratatui::crossterm::event::KeyCode;
+
+    /// A Popup-mode app with a selected bead whose Detail is open. The bead is
+    /// pre-cached so no test shells out to `bd show`.
+    fn detail_app() -> App {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let b = bead("open-1", "open");
+        app.beads = vec![b.clone()];
+        app.selected = Some("open-1".into());
+        app.detail_cache.insert("open-1".into(), b);
+        app.open_detail();
+        app
+    }
+
+    fn key(c: KeyCode) -> ratatui::crossterm::event::KeyEvent {
+        use ratatui::crossterm::event::KeyModifiers;
+        ratatui::crossterm::event::KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn detail_modal_scroll_keys_move_and_esc_closes() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        assert!(app.detail_modal);
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.detail_modal_scroll, 1);
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.detail_modal_scroll, 2);
+        handle_key(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.detail_modal_scroll, 1);
+        handle_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.detail_modal_scroll, 0);
+        // j clamps at zero and never goes negative.
+        handle_key(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.detail_modal_scroll, 0);
+
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.detail_modal_scroll, 0);
+        handle_key(&mut app, key(KeyCode::End));
+        assert_eq!(
+            app.detail_modal_scroll,
+            usize::MAX,
+            "End is clamped in render"
+        );
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.detail_modal_scroll, 0);
+
+        // Page keys move by the last rendered modal height (default 12 rows
+        // before the modal has drawn once).
+        handle_key(&mut app, key(KeyCode::PageDown));
+        assert_eq!(app.detail_modal_scroll, 12);
+        handle_key(&mut app, key(KeyCode::PageUp));
+        assert_eq!(app.detail_modal_scroll, 0);
+
+        // Esc closes the modal and never moves the board selection.
+        let sel = app.selected.clone();
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.detail_modal);
+        assert_eq!(app.selected, sel);
+        assert_eq!(app.detail_modal_scroll, 0);
+    }
+
+    #[test]
+    fn board_scoped_keys_are_inert_while_the_modal_is_open() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut a = bead("a", "open");
+        a.owner = Some("me@here".into());
+        let b = bead("b", "in_progress");
+        app.beads = vec![a, b];
+        app.selected = Some("a".into());
+        app.open_detail();
+        let before_view = app.view;
+        let before_selected = app.selected.clone();
+        let before_filter = app.filter.clone();
+        let before_sort = app.sort;
+        let before_collapsed = app.collapsed.clone();
+
+        for c in [
+            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'e', 's', 'c',
+            'n', 'm', 'x', 'G', 'K',
+        ] {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Tab));
+
+        assert!(app.detail_modal, "modal stays open under board keys");
+        assert_eq!(app.selected, before_selected, "board selection untouched");
+        assert_eq!(app.view, before_view);
+        assert_eq!(app.filter, before_filter, "board filter untouched");
+        assert!(!app.move_mode);
+        assert_eq!(app.sort, before_sort);
+        assert_eq!(app.collapsed, before_collapsed);
+        assert!(app.create_form.is_none(), "a must not open a form");
+        assert!(!app.status_pick, "s must not arm the status picker");
+        assert!(!app.should_quit, "q-quit stays out of the inert set");
+        assert!(!app.show_closed);
+
+        // q still quits from inside the modal.
+        handle_key(&mut app, key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn selecting_another_bead_resets_both_detail_scrolls() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let b = bead("b", "open");
+        app.detail_cache.insert("b".into(), b.clone());
+        app.detail_side_scroll = 9;
+        app.detail_modal_scroll = 9;
+        app.detail_scroll_id = Some("a".into());
+        app.selected = Some("a".into());
+        app.select("b".into());
+        assert_eq!(app.detail_side_scroll, 0, "dock restarts at the top");
+        assert_eq!(app.detail_modal_scroll, 0, "modal restarts at the top");
+        assert_eq!(app.detail_scroll_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_modal_and_clicks_are_swallowed() {
+        use crate::keys::{handle_key, handle_mouse};
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = detail_app();
+        let sel = app.selected.clone();
+        let scroll = |app: &mut App, kind: MouseEventKind, col: u16, row: u16| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        // A click anywhere (e.g. where a board row is) is swallowed by the modal.
+        scroll(&mut app, MouseEventKind::Down(MouseButton::Left), 5, 5);
+        assert_eq!(app.selected, sel, "click must not move the board selection");
+
+        // The wheel scrolls the modal, wherever it is.
+        scroll(&mut app, MouseEventKind::ScrollDown, 5, 5);
+        assert_eq!(app.detail_modal_scroll, 1);
+        assert_eq!(app.selected, sel);
+        scroll(&mut app, MouseEventKind::ScrollUp, 5, 5);
+        assert_eq!(app.detail_modal_scroll, 0);
+
+        // Esc still closes.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.detail_modal);
+    }
+
+    #[test]
+    fn mouse_wheel_over_the_dock_scrolls_it_not_the_selection() {
+        use crate::keys::handle_mouse;
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut long = bead("long", "open");
+        long.description = "word ".repeat(300);
+        app.beads = vec![long, bead("other", "open")];
+        app.view = View::List; // the wide split (board + dock) only for non-Kanban
+        app.selected = Some("long".into());
+        // Render once so the dock rect is known to hit-testing.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let dock = app
+            .hits
+            .detail_rect
+            .expect("wide split records the dock rect");
+        let mouse = |app: &mut App, kind: MouseEventKind, col: u16, row: u16| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        // Wheel inside the dock scrolls the dock only.
+        mouse(&mut app, MouseEventKind::ScrollDown, dock.x + 2, dock.y + 2);
+        let sel = app.selected.clone();
+        assert!(
+            app.detail_side_scroll > 0,
+            "wheel over the dock scrolls the dock"
+        );
+        assert_eq!(app.selected, sel, "the board selection does not move");
+        // Wheel outside the dock still moves the board.
+        let sel = app.selected.clone();
+        mouse(&mut app, MouseEventKind::ScrollDown, 2, 2);
+        assert_ne!(
+            app.selected, sel,
+            "wheel over the board moves the selection"
+        );
+    }
+
+    #[test]
+    fn modal_renders_scrollbar_only_when_content_overflows_and_is_85x88() {
+        use ratatui::{backend::TestBackend, Terminal};
+        // Long body: content overflows the modal, so the thin scrollbar shows.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut long = bead("long", "open");
+        long.description = "word ".repeat(400);
+        app.beads = vec![long.clone()];
+        app.detail_cache.insert("long".into(), long);
+        app.selected = Some("long".into());
+        app.open_detail();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains('▐'), "scrollbar must render on overflow");
+
+        // Short body: no overflow, no scrollbar anywhere.
+        let mut app = detail_app();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            !text.contains('▐') && !text.contains('░'),
+            "no scrollbar without overflow"
+        );
+    }
+
+    #[test]
+    fn modal_sized_about_85x88_of_the_terminal() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = detail_app();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let rect = app.hits.modal_rect.expect("modal rect recorded");
+        assert!(
+            (66..=70).contains(&rect.width),
+            "width ~85% of 80, got {}",
+            rect.width
+        );
+        assert!(
+            (19..=22).contains(&rect.height),
+            "height ~88% of 24, got {}",
+            rect.height
+        );
+        assert!(
+            rect.width < 80 && rect.height < 24,
+            "modal must not fill the whole terminal"
+        );
+    }
+
+    #[test]
+    fn narrow_terminal_floats_the_detail_and_wheel_scrolls_it() {
+        use crate::keys::handle_mouse;
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        // body.width <= 70 -> the docked Detail floats over the narrow board.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut long = bead("long", "open");
+        long.description = "word ".repeat(300);
+        app.beads = vec![long, bead("other", "open")];
+        app.view = View::List;
+        app.selected = Some("long".into());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let float = app.hits.detail_rect.expect("narrow float records a rect");
+        let sel = app.selected.clone();
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: float.x + 2,
+                row: float.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(
+            app.detail_side_scroll > 0,
+            "wheel over the floated Detail scrolls it"
+        );
+        assert_eq!(app.selected, sel, "the board selection does not move");
+    }
+
+    #[test]
+    fn modal_render_survives_a_degenerate_tiny_terminal() {
+        use ratatui::{backend::TestBackend, Terminal};
+        // A 3-row terminal leaves the modal with no inner rows; the scrollbar
+        // path must not underflow (height - thumb) or touch the buffer.
+        let mut app = detail_app();
+        let mut term = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(app.hits.modal_rect.is_some(), "modal rect still recorded");
+        assert!(app.detail_modal, "modal still open across the draw");
     }
 }

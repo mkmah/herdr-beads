@@ -35,7 +35,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         // narrow sidebar: float the detail on top of the list (Clear-backed
         // modal) instead of splitting it below, so the full list stays put.
         render_view(f, body, app);
-        views::detail::render_modal(f, area, app);
+        views::detail::render_float(f, area, app);
     } else {
         render_view(f, body, app);
     }
