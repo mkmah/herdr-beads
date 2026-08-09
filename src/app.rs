@@ -1049,7 +1049,7 @@ mod tests {
         let p = app.launch_picker.as_ref().unwrap();
         assert!(!p.map_row);
         assert!(
-            p.command.starts_with("/implement m1."),
+            p.command.starts_with("/implement m1"),
             "got: {}",
             p.command
         );

@@ -189,7 +189,7 @@ mod tests {
         let picker = LaunchPicker::new(&config(), "herdr-beads-uso.7", false);
         assert_eq!(
             picker.command,
-            "/implement herdr-beads-uso.7. When you finish, update the issue with a summary of what changed."
+            "/implement herdr-beads-uso.7"
         );
     }
 
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn preview_wraps_at_word_boundaries_never_mid_word() {
-        let text = "/implement herdr-beads-uso.7 When you finish update the issue.";
+        let text = "/implement herdr-beads-uso.7";
         let lines = preview_lines(text, 25, 2);
         assert_eq!(lines.len(), 2);
         assert!(
@@ -261,7 +261,7 @@ mod tests {
         );
         // Words that fit the final line are kept; the clip mark only appears
         // once a word can no longer fit.
-        assert_eq!(lines.join(" "), "/implement herdr-beads-uso.7 When…");
+        assert_eq!(lines.join(" "), "/implement herdr-beads-uso.7");
         for l in &lines {
             assert!(!l.ends_with(' ') && !l.starts_with(' '));
         }

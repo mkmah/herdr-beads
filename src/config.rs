@@ -18,8 +18,7 @@ pub const FILE_NAME: &str = "herdr-beads.toml";
 pub const DEFAULT_AGENT: &str = "opencode";
 pub const DEFAULT_OPTIONS: &[&str] = &["opencode", "claude"];
 pub const DEFAULT_WAYFINDER_TEXT: &str = "/wayfinder {id}";
-pub const DEFAULT_IMPLEMENT_TEXT: &str =
-    "/implement {id}. When you finish, update the issue with a summary of what changed.";
+pub const DEFAULT_IMPLEMENT_TEXT: &str = "/implement {id}";
 
 /// Where a launched agent session lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,10 +219,7 @@ mod tests {
         );
         assert_eq!(c.launch.surface, Surface::Tab);
         assert_eq!(c.launch.wayfinder_text, "/wayfinder {id}");
-        assert_eq!(
-            c.launch.implement_text,
-            "/implement {id}. When you finish, update the issue with a summary of what changed."
-        );
+        assert_eq!(c.launch.implement_text, "/implement {id}");
     }
 
     #[test]
@@ -352,7 +348,7 @@ implement_text = "build {id} please"
         );
         assert_eq!(
             c.command_text(false, "herdr-beads-uso.7"),
-            "/implement herdr-beads-uso.7. When you finish, update the issue with a summary of what changed."
+            "/implement herdr-beads-uso.7"
         );
     }
 
