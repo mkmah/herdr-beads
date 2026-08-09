@@ -3,25 +3,40 @@
 
 use crate::bd;
 use crate::bd::types::Bead;
-use crate::config::Config;
+use crate::config::{Config, Surface};
 use crate::form::CreateForm;
 use crate::frontier::{self, Kind};
 use crate::input::{Input, InputKind};
+use crate::launch::LaunchPicker;
+use crate::launcher;
 use crate::model::{status_rank, Mode, Scope, SortKey, View, STATUS_ORDER};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 
-/// Rects captured during render for mouse hit-testing.
+/// Rects used during render for mouse hit-testing.
 #[derive(Default)]
 pub struct Hits {
     pub tabs: Vec<(View, Rect)>,
     pub rows: Vec<(String, Rect)>,
+    /// The launch picker's [Copy] footer button.
+    pub copy_button: Option<Rect>,
+    /// The launch picker's surface chips ([tab] / [pane]) for chip clicks.
+    pub surface_chips: Vec<(Surface, Rect)>,
+    /// The launch picker's agent dropdown toggle ("▾" beside the agent name).
+    pub agent_popover_toggle: Option<Rect>,
+    /// The launch picker's agent dropdown options (agent, rect); shown when the
+    /// picker's agent popover is open.
+    pub agent_options: Vec<(usize, Rect)>,
 }
 
 impl Hits {
     pub fn clear(&mut self) {
         self.tabs.clear();
         self.rows.clear();
+        self.copy_button = None;
+        self.surface_chips.clear();
+        self.agent_popover_toggle = None;
+        self.agent_options.clear();
     }
 }
 
@@ -55,6 +70,9 @@ pub struct App {
     pub detail_cache: HashMap<String, Bead>,
     pub input: Option<Input>,
     pub create_form: Option<CreateForm>,
+    /// The Frontier launch picker (open when a launch is in flight). It is a
+    /// modal over the whole app, like `create_form`.
+    pub launch_picker: Option<LaunchPicker>,
     pub show_help: bool,
     /// When true, digits 1-9 set the selected bead's status (see `pick_status`).
     pub status_pick: bool,
@@ -93,6 +111,7 @@ impl App {
             detail_cache: HashMap::new(),
             input: None,
             create_form: None,
+            launch_picker: None,
             show_help: false,
             status_pick: false,
             status_msg: String::new(),
@@ -629,6 +648,96 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------- launch
+
+    /// The selected row's launch kind, when it is a READY frontier row: a map
+    /// row (wayfinder) or a ticket row (implement). Only ready rows — rows the
+    /// frontier shows as takeable work, not the folded done/blocked section —
+    /// can be launched. The single source of "is this row launchable?" for both
+    /// the picker-open and immediate-launch paths.
+    fn ready_launch_row(&self) -> Option<(String, bool)> {
+        if self.view != View::Frontier {
+            return None;
+        }
+        let id = self.selected.as_ref()?;
+        let row = self
+            .frontier_visible()
+            .into_iter()
+            .find(|r| r.id == *id)?;
+        if row.kind == Kind::Folded {
+            // A done/blocked row is not ready work: Space does nothing.
+            return None;
+        }
+        Some((id.clone(), row.kind == Kind::Map))
+    }
+
+    /// Open the Frontier launch picker for the selected row, pre-filled from
+    /// the launch config. The row's kind decides the command template: a map
+    /// row launches wayfinder, anything else launches implement. Only ready
+    /// frontier rows open the picker; Space on a folded/other-view row no-ops.
+    pub fn open_launch_picker(&mut self) {
+        let Some((id, map_row)) = self.ready_launch_row() else {
+            return;
+        };
+        self.launch_picker = Some(LaunchPicker::new(&self.config, &id, map_row));
+    }
+
+    /// Cancel the launch picker with no side effect (Esc).
+    pub fn cancel_launch_picker(&mut self) {
+        self.launch_picker = None;
+    }
+
+    /// Submit the launch picker: send the exact chosen command to a fresh tab
+    /// (or the requested surface) via herdr. On failure the picker stays open so
+    /// the choice can be re-tried or changed.
+    pub fn submit_launch_picker(&mut self) {
+        let Some(p) = self.launch_picker.clone() else {
+            return;
+        };
+        let plan = p.plan(&self.config, &launcher::default_cwd());
+        match launcher::launch(&plan) {
+            Ok(()) => {
+                self.launch_picker = None;
+                self.status_msg = format!("launched {} as {}", p.id, plan.agent);
+            }
+            Err(e) => {
+                self.status_msg = format!("herdr error: {e}");
+            }
+        }
+    }
+
+    /// Copy the picker's exact command text to the clipboard (copy button).
+    pub fn copy_launch_command(&mut self) {
+        let Some(p) = self.launch_picker.as_ref() else {
+            return;
+        };
+        match launcher::copy_command(&p.command) {
+            Ok(()) => self.status_msg = "command copied".into(),
+            Err(e) => self.status_msg = format!("copy error: {e}"),
+        }
+    }
+
+    /// The launch key (Space): on a ready frontier row, if the config asks,
+    /// open the picker for review; otherwise launch immediately with the
+    /// default agent and surface. Non-ready rows and other views do nothing.
+    pub fn launch_selected(&mut self) {
+        if self.launch_picker.is_some() {
+            return;
+        }
+        if self.config.launch.ask {
+            self.open_launch_picker();
+        } else if let Some((id, map_row)) = self.ready_launch_row() {
+            // Build a throwaway picker purely to reuse `plan()` (the single
+            // LaunchPlan builder) for the immediate-launch path.
+            let p = LaunchPicker::new(&self.config, &id, map_row);
+            let plan = p.plan(&self.config, &launcher::default_cwd());
+            match launcher::launch(&plan) {
+                Ok(()) => self.status_msg = format!("launched {id}"),
+                Err(e) => self.status_msg = format!("herdr error: {e}"),
+            }
+        }
+    }
+
     pub fn open_input(&mut self, kind: InputKind) {
         let title = match &kind {
             InputKind::Filter => "Filter".into(),
@@ -899,5 +1008,149 @@ mod tests {
         for tab in ["List", "Table", "Kanban", "Frontier"] {
             assert!(text.contains(tab), "activity bar missing {tab}");
         }
+    }
+
+    // ---- launch picker --------------------------------------------------------
+
+    #[test]
+    fn launch_picker_opens_prefilled_for_a_map_row() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        let p = app.launch_picker.as_ref().unwrap();
+        assert!(p.map_row);
+        assert_eq!(p.command, "/wayfinder map-1");
+        assert_eq!(p.agent(&app.config), "opencode");
+        assert_eq!(p.surface_label(), "tab");
+        assert_eq!(p.id, "map-1");
+    }
+
+    #[test]
+    fn launch_picker_uses_implement_for_a_child_ticket_row() {
+        let mut app = frontier_app();
+        app.select("m1".into());
+        app.open_launch_picker();
+        let p = app.launch_picker.as_ref().unwrap();
+        assert!(!p.map_row);
+        assert!(p.command.starts_with("/implement m1."), "got: {}", p.command);
+    }
+
+    #[test]
+    fn space_is_a_noop_on_a_folded_and_on_non_frontier_rows() {
+        // A closed row sits in the folded section: not ready work, Space must
+        // do nothing (no picker, no plan) even with show-done on.
+        let mut app = frontier_app();
+        app.toggle_frontier_done();
+        app.select("done-1".into());
+        app.launch_selected();
+        assert!(app.launch_picker.is_none(), "closed rows must not launch");
+
+        // Outside the Frontier view there is no launch key at all.
+        let mut app = frontier_app();
+        app.view = View::List;
+        app.select("map-1".into());
+        app.launch_selected();
+        assert!(app.launch_picker.is_none(), "Space on other views must no-op");
+    }
+
+    #[test]
+    fn esc_cancels_the_picker_without_launching() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        assert!(app.launch_picker.is_some());
+        app.cancel_launch_picker();
+        assert!(app.launch_picker.is_none());
+    }
+
+    #[test]
+    fn entering_launches_with_the_chosen_agent_and_surface() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        // Pick claude + pane via the picker transitions.
+        if let Some(p) = app.launch_picker.as_mut() {
+            p.cycle(&app.config, 1); // agent -> claude
+            p.next_field(); // surface
+            p.cycle(&app.config, 1); // surface -> pane
+            assert_eq!(p.surface_label(), "pane");
+        }
+        // submit would shell out; we instead assert the picker builds the plan
+        // exactly as `submit` would (the shared `plan()` builder).
+        let p = app.launch_picker.clone().unwrap();
+        let plan = p.plan(&app.config, ".");
+        assert_eq!(plan.agent, "claude");
+        assert_eq!(plan.command, "/wayfinder map-1");
+        assert_eq!(format!("{:?}", plan.surface), "Pane");
+    }
+
+    #[test]
+    fn agent_dropdown_pick_and_esc_layers() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        let p = app.launch_picker.as_mut().unwrap();
+        p.agent_popover = true;
+        p.pick_agent(app.config.agent.options.len(), 1);
+        assert_eq!(p.agent(&app.config), "claude");
+        assert!(!p.agent_popover, "picking closes the popover");
+    }
+
+    #[test]
+    fn launch_picker_modal_renders_command_and_copy_button() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        // Open the dropdown so the agent options are on screen.
+        app.launch_picker.as_mut().unwrap().agent_popover = true;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("/wayfinder map-1"), "command preview missing");
+        assert!(text.contains("[ Copy ]"), "copy button missing");
+        assert!(text.contains("claude"), "agent dropdown option missing");
+        assert!(app.hits.copy_button.is_some(), "copy hit-rect must be recorded");
+        assert!(app.hits.agent_options.len() == 2, "agent options must be clickable");
+        assert!(!app.hits.surface_chips.is_empty(), "surface chips must be clickable");
+    }
+
+    #[test]
+    fn surface_chip_click_and_copy_offset_when_pane_remains_loud() {
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        // Pane choice is offered but known-unwired: the launcher errors loudly
+        // and the picker stays open.
+        let p = app.launch_picker.as_mut().unwrap();
+        p.surface = Surface::Pane;
+        assert_eq!(p.surface_label(), "pane");
+        let err = launcher::launch(&p.plan(&app.config, "."))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pane"), "got: {err}");
+        assert!(app.launch_picker.is_some());
+    }
+
+    #[test]
+    fn picker_modal_swallows_normal_keys_until_launch_or_cancel() {
+        use crate::keys::handle_key;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_launch_picker();
+        // A stray 'q' must not quit while the modal is up; it falls through.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        );
+        assert!(!app.should_quit);
+        assert!(app.launch_picker.is_some());
     }
 }

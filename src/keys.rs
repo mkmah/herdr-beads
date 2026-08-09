@@ -17,6 +17,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("1-9", "jump to status group N (not in Frontier)"),
         ("[ ]", "jump to prev / next status group (not in Frontier)"),
         ("Enter", "open detail"),
+        ("Space", "launch selected row (agent picker when ask = true)"),
         ("d", "toggle detail pane / modal"),
         ("v", "move mode: then h/l retags status"),
         ("c", "claim (in_progress + assign you)"),
@@ -53,6 +54,41 @@ fn hit(r: &Rect, col: u16, row: u16) -> bool {
 pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
     match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            if app.launch_picker.is_some() {
+                // The picker modal swallows row/tab clicks, but its own
+                // interactive bits respond: [Copy], the surface chips, and the
+                // agent dropdown (toggle ▾, then pick an option).
+                if let Some(r) = app.hits.copy_button {
+                    if hit(&r, ev.column, ev.row) {
+                        app.copy_launch_command();
+                        return;
+                    }
+                }
+                if let Some(p) = app.launch_picker.as_mut() {
+                    let opts = app.config.agent.options.len();
+                    for (agent, r) in app.hits.agent_options.clone() {
+                        if hit(&r, ev.column, ev.row) {
+                            p.pick_agent(opts, agent);
+                            return;
+                        }
+                    }
+                    for (surface, r) in app.hits.surface_chips.clone() {
+                        if hit(&r, ev.column, ev.row) {
+                            p.surface = surface;
+                            return;
+                        }
+                    }
+                    if app.hits.agent_popover_toggle.is_some() {
+                        if let Some(r) = app.hits.agent_popover_toggle {
+                            if hit(&r, ev.column, ev.row) {
+                                p.toggle_agent_popover();
+                                return;
+                            }
+                        }
+                    }
+                }
+                return; // the picker modal swallows row/tab clicks
+            }
             for (v, r) in app.hits.tabs.clone() {
                 if hit(&r, ev.column, ev.row) {
                     app.set_view(v);
@@ -98,6 +134,51 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::Right => f.right(),
             KeyCode::Backspace => f.backspace(),
             KeyCode::Char(c) => f.input_char(c),
+            _ => {}
+        }
+        return;
+    }
+
+    // 1c) Launch picker modal.
+    if app.launch_picker.is_some() {
+        // Esc first closes an open agent dropdown; a second Esc cancels.
+        if key.code == KeyCode::Esc {
+            if app
+                .launch_picker
+                .as_ref()
+                .is_some_and(|p| p.agent_popover)
+            {
+                if let Some(p) = app.launch_picker.as_mut() {
+                    p.agent_popover = false;
+                }
+                return;
+            }
+            app.cancel_launch_picker();
+            return;
+        }
+        match key.code {
+            KeyCode::Enter => app.submit_launch_picker(),
+            KeyCode::Tab | KeyCode::Down => {
+                if let Some(p) = app.launch_picker.as_mut() {
+                    p.next_field();
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let Some(p) = app.launch_picker.as_mut() {
+                    p.prev_field();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(p) = app.launch_picker.as_mut() {
+                    p.cycle(&app.config, -1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(p) = app.launch_picker.as_mut() {
+                    p.cycle(&app.config, 1);
+                }
+            }
+            KeyCode::Char('y') => app.copy_launch_command(),
             _ => {}
         }
         return;
@@ -223,6 +304,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') => app.reload(),
         KeyCode::Char('f') => app.toggle_zoom(),
+        KeyCode::Char(' ') => app.launch_selected(),
         _ => {}
     }
 }

@@ -27,13 +27,16 @@ pub enum Surface {
 }
 
 impl Surface {
-    // Used by the launch picker to label the surface choice.
-    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Surface::Tab => "tab",
             Surface::Pane => "pane",
         }
+    }
+
+    /// All surfaces, in picker display order.
+    pub fn all() -> [Surface; 2] {
+        [Surface::Tab, Surface::Pane]
     }
 }
 

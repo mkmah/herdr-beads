@@ -8,6 +8,8 @@ mod form;
 mod frontier;
 mod input;
 mod keys;
+mod launch;
+mod launcher;
 mod model;
 mod selftest;
 mod ui;

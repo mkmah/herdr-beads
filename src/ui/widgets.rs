@@ -1,6 +1,7 @@
 //! Shared UI helpers: activity bar, status bar, input prompt, help overlay.
 
-use crate::app::App;
+use crate::app::{App, Hits};
+use crate::config::{Config, Surface};
 use crate::form::CreateForm;
 use crate::keys::help_lines;
 use crate::model::{status_label, View};
@@ -270,6 +271,155 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
             .wrap(Wrap { trim: false }),
         rect,
     );
+}
+
+/// The Frontier launch picker modal: agent (dropdown) + surface (chips) fields,
+/// a wrapped read-only command preview, and a clickable [Copy] footer button
+/// (also `y`). Mouse hit rects for the picker's own controls are recorded in
+/// `hits`.
+pub fn render_launch_picker(
+    f: &mut Frame,
+    area: Rect,
+    config: &Config,
+    hits: &mut Hits,
+    picker: &crate::launch::LaunchPicker,
+) {
+    use crate::launch::{preview_lines, FIELD_AGENT, FIELD_SURFACE};
+    let rect = centered_rect(70, 46, area);
+    let inner = Rect::new(
+        rect.x + 1,
+        rect.y + 1,
+        rect.width.saturating_sub(2),
+        rect.height.saturating_sub(2),
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::MAUVE))
+        .title(" Launch - Tab/↓ field · ←→ cycle · Enter launch · Esc cancel ")
+        .style(Style::default().bg(Color::Reset));
+    f.render_widget(block, rect);
+
+    let label_style = |i: u8| {
+        if i == picker.field {
+            Style::default().fg(theme::MAUVE).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::OVERLAY1)
+        }
+    };
+    // Fixed value column so chip/dropdown rects are predictable.
+    let val_x = inner.x + 14;
+    let mut y = inner.y;
+
+    // Row 0: Agent — the chosen option plus a ▾ toggle (opens the dropdown).
+    f.buffer_mut().set_string(inner.x, y, "  Agent", label_style(FIELD_AGENT));
+    f.buffer_mut().set_string(val_x, y, picker.agent(config), Style::default().fg(theme::MAUVE));
+    let toggle_rect = Rect::new(val_x + picker.agent(config).chars().count() as u16 + 1, y, 3, 1);
+    f.buffer_mut().set_string(
+        toggle_rect.x,
+        toggle_rect.y,
+        "▾",
+        Style::default().fg(if picker.agent_popover { theme::YELLOW } else { theme::OVERLAY1 }),
+    );
+    hits.agent_popover_toggle = Some(toggle_rect);
+    y += 1;
+
+    // Row 1: Surface — two toggle chips, active highlighted; each recorded for
+    // a chip click.
+    f.buffer_mut().set_string(inner.x, y, "  Surface", label_style(FIELD_SURFACE));
+    let mut x = val_x;
+    for s in Surface::all() {
+        let active = picker.surface == s;
+        let w = (s.as_str().len() + 2) as u16;
+        let chip = Rect::new(x, y, w, 1);
+        f.buffer_mut().set_stringn(
+            chip.x,
+            chip.y,
+            format!(" {} ", s.as_str()),
+            w.into(),
+            Style::default()
+                .fg(if active { theme::TEXT } else { theme::OVERLAY0 })
+                .bg(if active { theme::MAUVE } else { theme::SURFACE1 })
+                .add_modifier(Modifier::BOLD),
+        );
+        hits.surface_chips.push((s, chip));
+        x += w + 1;
+    }
+    y += 2;
+
+    // Agent dropdown popover when open: one line per option, recorded for clicks.
+    if picker.agent_popover {
+        for (i, a) in config.agent.options.iter().enumerate() {
+            let sel = i == picker.agent_idx;
+            let row = Rect::new(val_x, y, inner.x + inner.width - val_x, 1);
+            f.buffer_mut().set_stringn(
+                row.x,
+                row.y,
+                a,
+                row.width.into(),
+                Style::default()
+                    .fg(if sel { theme::TEXT } else { theme::OVERLAY1 })
+                    .bg(if sel { theme::MAUVE } else { theme::SURFACE1 }),
+            );
+            hits.agent_options.push((i, row));
+            y += 1;
+        }
+    }
+    y += 1;
+
+    // Pane is only wired in the launch-polish ticket: surface the limitation
+    // so the user isn't surprised by the loud error on Enter.
+    if picker.surface == Surface::Pane {
+        f.buffer_mut().set_string(
+            inner.x,
+            y,
+            "  pane isn't wired up yet — the launch-polish ticket adds split panes; choosing tab or seeing the error on Enter",
+            Style::default().fg(theme::YELLOW),
+        );
+        y += 2;
+    }
+
+    // Command preview: 2–3 wrapped lines, accent-coloured, truncated with ….
+    f.buffer_mut().set_string(
+        inner.x,
+        y,
+        format!("  {} · Command", if picker.map_row { "map row" } else { "ticket row" }),
+        Style::default().fg(theme::OVERLAY1),
+    );
+    y += 1;
+    let preview_w = (inner.width.saturating_sub(2) as usize).max(8);
+    for l in preview_lines(&picker.command, preview_w, 3) {
+        f.buffer_mut().set_string(inner.x, y, &l, Style::default().fg(theme::YELLOW));
+        y += 1;
+    }
+    y += 1;
+
+    f.buffer_mut().set_string(inner.x, y, " Enter", Style::default().fg(theme::MAUVE));
+    f.buffer_mut().set_string(
+        inner.x + 7,
+        y,
+        format!("launch into a new {} · y: copy · Esc: cancel", picker.surface_label()),
+        Style::default().fg(theme::SUBTEXT),
+    );
+
+    // Footer: a [Copy] button (clickable) with the y-hint beside it.
+    let footer_y = rect.y + rect.height - 2;
+    let copy_area = Rect::new(rect.x + (rect.width / 2).saturating_sub(6), footer_y, 8, 1);
+    f.buffer_mut().set_stringn(
+        copy_area.x,
+        copy_area.y,
+        "[ Copy ]",
+        copy_area.width.into(),
+        Style::default().fg(Color::Black).bg(theme::MAUVE).add_modifier(Modifier::BOLD),
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" y / ", Style::default().fg(theme::MAUVE)),
+        ])),
+        Rect::new(rect.x + 2, footer_y, 6, 1),
+    );
+    hits.copy_button = Some(copy_area);
 }
 
 /// Status picker overlay: board statuses numbered 1-9 for a one-key retag.

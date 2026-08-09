@@ -48,6 +48,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if let Some(fm) = app.create_form.as_ref() {
         widgets::render_create_form(f, area, fm);
     }
+    if let Some(p) = app.launch_picker.as_ref() {
+        widgets::render_launch_picker(f, area, &app.config, &mut app.hits, p);
+    }
     if app.input.is_some() {
         widgets::render_input(f, area, app);
     }
