@@ -210,7 +210,10 @@ mod tests {
 
     fn assert_defaults(c: &Config) {
         assert_eq!(c.agent.default, "opencode");
-        assert_eq!(c.agent.options, vec!["opencode".to_string(), "claude".to_string()]);
+        assert_eq!(
+            c.agent.options,
+            vec!["opencode".to_string(), "claude".to_string()]
+        );
         assert_eq!(c.launch.surface, Surface::Tab);
         assert!(c.launch.ask);
         assert_eq!(c.launch.wayfinder_text, "/wayfinder {id}");
@@ -222,10 +225,8 @@ mod tests {
 
     #[test]
     fn absent_file_applies_defaults() {
-        let root = std::env::temp_dir().join(format!(
-            "herdr-beads-config-absent-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("herdr-beads-config-absent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".beads")).unwrap();
         assert!(!Config::repo_path(&root).exists());
@@ -253,7 +254,10 @@ implement_text = "build {id} please"
 "#;
         let c = Config::parse(text).unwrap();
         assert_eq!(c.agent.default, "claude");
-        assert_eq!(c.agent.options, vec!["claude".to_string(), "opencode".to_string()]);
+        assert_eq!(
+            c.agent.options,
+            vec!["claude".to_string(), "opencode".to_string()]
+        );
         assert_eq!(c.launch.surface, Surface::Pane);
         assert!(!c.launch.ask);
         assert_eq!(c.launch.wayfinder_text, "go find {id}");
@@ -265,15 +269,23 @@ implement_text = "build {id} please"
         let c = Config::parse("[agent]\ndefault = \"claude\"").unwrap();
         assert_eq!(c.agent.default, "claude");
         // options, launch all fall back to defaults
-        assert_eq!(c.agent.options, vec!["opencode".to_string(), "claude".to_string()]);
+        assert_eq!(
+            c.agent.options,
+            vec!["opencode".to_string(), "claude".to_string()]
+        );
         assert_eq!(c.launch.surface, Surface::Tab);
         assert!(c.launch.ask);
     }
 
     #[test]
     fn rejects_unknown_surface() {
-        let err = Config::parse("[launch]\nsurface = \"split\"").unwrap_err().to_string();
-        assert!(err.contains("unknown [launch].surface") && err.contains("split"), "got: {err}");
+        let err = Config::parse("[launch]\nsurface = \"split\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown [launch].surface") && err.contains("split"),
+            "got: {err}"
+        );
         assert!(err.contains("tab") && err.contains("pane"), "got: {err}");
     }
 
@@ -281,12 +293,17 @@ implement_text = "build {id} please"
     fn rejects_default_not_in_options() {
         let text = "[agent]\ndefault = \"gemini\"\noptions = [\"opencode\", \"claude\"]";
         let err = Config::parse(text).unwrap_err().to_string();
-        assert!(err.contains("default") && err.contains("gemini") && err.contains("options"), "got: {err}");
+        assert!(
+            err.contains("default") && err.contains("gemini") && err.contains("options"),
+            "got: {err}"
+        );
     }
 
     #[test]
     fn rejects_unknown_keys_and_sections() {
-        let err = Config::parse("[launch]\nfrobnicate = true").unwrap_err().to_string();
+        let err = Config::parse("[launch]\nfrobnicate = true")
+            .unwrap_err()
+            .to_string();
         assert!(!err.is_empty(), "unknown launch key must be rejected");
         let err = Config::parse("[frontier]\nx = 1").unwrap_err().to_string();
         assert!(!err.is_empty(), "unknown section must be rejected");
@@ -302,10 +319,16 @@ implement_text = "build {id} please"
         let err = Config::parse("[launch]\nimplement_text = \"/implement\"")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("implement_text") && err.contains("{id}"), "got: {err}");
+        assert!(
+            err.contains("implement_text") && err.contains("{id}"),
+            "got: {err}"
+        );
         assert!(Config::parse("[launch]\nwayfinder_text = \"/wayfinder\"").is_err());
         // Every template including a {id} still parses.
-        assert!(Config::parse("[launch]\nwayfinder_text = \"/w {id}\"\nimplement_text = \"{id}\"").is_ok());
+        assert!(
+            Config::parse("[launch]\nwayfinder_text = \"/w {id}\"\nimplement_text = \"{id}\"")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -339,10 +362,8 @@ implement_text = "build {id} please"
 
     #[test]
     fn load_from_root_reads_existing_file() {
-        let root = std::env::temp_dir().join(format!(
-            "herdr-beads-config-present-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("herdr-beads-config-present-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".beads")).unwrap();
         std::fs::write(

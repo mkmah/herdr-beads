@@ -348,9 +348,7 @@ impl App {
         if statuses.is_empty() {
             return;
         }
-        let cur = self
-            .selected_bead()
-            .map(|b| self.group_of(b).to_string());
+        let cur = self.selected_bead().map(|b| self.group_of(b).to_string());
         let cur_idx = cur
             .and_then(|s| statuses.iter().position(|x| *x == s))
             .unwrap_or(0) as i32;
@@ -497,10 +495,7 @@ impl App {
     /// Focus the selected bead's status group: collapse every other group, or
     /// expand all again when already focused. A no-op-friendly solo toggle.
     pub fn focus_status(&mut self) {
-        let Some(cur) = self
-            .selected_bead()
-            .map(|b| self.group_of(b).to_string())
-        else {
+        let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
             return;
         };
         let all = self.board_statuses();

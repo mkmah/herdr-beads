@@ -8,7 +8,33 @@
 //! Some fields exist only to be deserialized (schema completeness).
 #![allow(dead_code)]
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// Tolerant labels deserializer: accepts a JSON array of strings, a single
+/// string (`"a,b"` or `"a b"`), or null/missing → an empty vec. Older `bd`
+/// versions emitted labels as one string; newer emit an array.
+fn de_labels<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Labels {
+        Many(Vec<String>),
+        One(String),
+        None,
+    }
+    match Labels::deserialize(d)? {
+        Labels::Many(v) => Ok(v),
+        Labels::One(s) => Ok(s
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect()),
+        Labels::None => Ok(Vec::new()),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Dependency {
@@ -76,10 +102,18 @@ pub struct Bead {
     pub dependent_count: u32,
     #[serde(default)]
     pub comment_count: u32,
+    /// Labels from `bd list --json`. The `wayfinder:*` labels drive frontier
+    /// classification; `wayfinder:map` marks a wayfinder effort's cluster.
+    #[serde(default = "default_labels", deserialize_with = "de_labels")]
+    pub labels: Vec<String>,
 }
 
 fn default_status() -> String {
     "open".to_string()
+}
+
+fn default_labels() -> Vec<String> {
+    Vec::new()
 }
 
 impl Bead {
@@ -89,6 +123,27 @@ impl Bead {
             Some(o) if !o.is_empty() => o.split('@').next().unwrap_or(o),
             _ => "-",
         }
+    }
+
+    /// The `wayfinder:*` label values on this bead (e.g. `["map", "research"]`).
+    /// `wayfinder:map` marks cluster membership; the others describe the work.
+    pub fn wayfinder_tags(&self) -> impl Iterator<Item = &str> {
+        self.labels
+            .iter()
+            .filter_map(|l| l.strip_prefix("wayfinder:"))
+    }
+
+    /// The parent bead id, from the parent-child dependency edge. `bd list`
+    /// carries parenthood only as an edge (`depends_on`/`depends_on_id` with
+    /// type `parent-child`), never as a field.
+    pub fn parent_id(&self) -> Option<&str> {
+        self.dependencies.iter().find_map(|d| {
+            if d.dep_type.as_deref() == Some("parent-child") {
+                d.other_id()
+            } else {
+                None
+            }
+        })
     }
 
     pub fn is_closed(&self) -> bool {

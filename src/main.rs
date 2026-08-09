@@ -5,6 +5,7 @@ mod app;
 mod bd;
 mod config;
 mod form;
+mod frontier;
 mod input;
 mod keys;
 mod model;

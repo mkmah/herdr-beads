@@ -4,6 +4,7 @@
 
 use crate::bd;
 use crate::bd::types::Bead;
+use crate::frontier::{self, Kind};
 use crate::model::{status_glyph, status_label, status_rank, Scope};
 use anyhow::Result;
 
@@ -30,10 +31,7 @@ pub fn run(scope: Scope) -> Result<()> {
     statuses.sort_by_key(|s| (status_rank(s), s.clone()));
 
     for status in statuses {
-        let mut members: Vec<&_> = beads
-            .iter()
-            .filter(|b| group(b) == status)
-            .collect();
+        let mut members: Vec<&_> = beads.iter().filter(|b| group(b) == status).collect();
         members.sort_by_key(|a| a.priority);
         println!(
             "{} {} ({})",
@@ -51,5 +49,47 @@ pub fn run(scope: Scope) -> Result<()> {
         }
         println!();
     }
+
+    println!("Frontier");
+    print_frontier(&beads);
     Ok(())
+}
+
+/// The derived frontier index as plain text: maps → frontier children → other
+/// ready → done/blocked, each row with its classification tag. A headless view
+/// of the same rows the Frontier tab renders.
+fn print_frontier(beads: &[Bead]) {
+    let rows = frontier::frontier_rows(beads);
+    let find = |id: &str| beads.iter().find(|b| b.id == id);
+    for row in &rows {
+        let b = find(&row.id).expect("frontier row id exists in beads");
+        let prefix = match row.kind {
+            Kind::Map => "M ",
+            Kind::Child => "    - ",
+            Kind::Other => "  o ",
+            Kind::Folded => "    · ",
+        };
+        let tag = row.tag.label();
+        let status = match row.kind {
+            // Stored status of a blocked bead is `open`; the folded badge shows
+            // the derived state instead.
+            Kind::Folded if frontier::is_blocked(beads, b) => "blocked",
+            Kind::Folded => "closed",
+            _ => "",
+        };
+        let suffix = if status.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", status)
+        };
+        println!(
+            "{}{:<10} P{}{:<9} {}{}",
+            prefix,
+            row.id,
+            b.priority,
+            format!("[{}]", tag),
+            b.title.chars().take(60).collect::<String>(),
+            suffix
+        );
+    }
 }
