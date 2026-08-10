@@ -354,6 +354,18 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     build_content(b, false).lines
 }
 
+/// The linked-bead ids in render order (Parent ↑, then Blocked by ←, then
+/// Blocks →), the same sequence `build_content` reports as jump targets. The
+/// modal's keyboard focus (`f`/`Enter`) indexes this list. Extracted so the App
+/// can reason about focus without re-running the full section build.
+pub fn link_ids(b: &Bead) -> Vec<String> {
+    build_content(b, true)
+        .links
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect()
+}
+
 /// Render the comment thread: each comment shows its author plus a relative-
 /// absolute time pair (`3h ago · Fri Aug 8 · 3:04 PM`), then its body as
 /// markdown. An empty thread omits the section entirely.
@@ -465,6 +477,20 @@ fn render_scroll_para(
     inner
 }
 
+/// Cumulative wrapped-row offset of each logical line at `width`: `tops[i]` is
+/// the wrapped row where line `i` begins (its top screen row before scroll).
+/// Shared by the focus ring (`apply_link_focus`) and the click hit-rect mapper
+/// (`record_modal_hits`) so both reason about word-wrap identically.
+fn wrapped_tops(lines: &[Line<'_>], width: usize) -> Vec<usize> {
+    let mut tops = Vec::with_capacity(lines.len());
+    let mut cum = 0usize;
+    for line in lines {
+        tops.push(cum);
+        cum += wrapped_row_count(std::slice::from_ref(line), width);
+    }
+    tops
+}
+
 /// Count the wrapped rows `Paragraph` will render for `lines` at `width`,
 /// mirroring ratatui's word-wrap (a line that fits contributes one row; a
 /// longer one is broken at word boundaries, hard-breaking words that still
@@ -571,7 +597,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
     app.hits.modal_rect = Some(rect);
     // Mask the board behind the modal so scroll text doesn't mix with it.
     f.render_widget(Clear, rect);
-    let content = match app.detail_bead() {
+    let mut content = match app.detail_bead() {
         Some(b) => build_content(&b, true),
         None => DetailContent {
             lines: vec![Line::from(Span::styled(
@@ -582,16 +608,87 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
             id: String::new(),
         },
     };
+    apply_link_focus(app, &mut content, rect);
     let inner = render_scroll_para(
         f,
         rect,
         content.lines.clone(),
-        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · click a link to jump ",
+        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · f focus link · ⏎ jump · click a link ",
         Style::default().fg(theme::MAUVE),
         &mut app.detail_modal_scroll,
     );
     app.hits.modal_height = inner.height;
     record_modal_hits(&mut app.hits, inner, app.detail_modal_scroll, &content);
+}
+
+/// Apply the keyboard focus ring to the modal content: drop a stale focus index
+/// if the shown bead's links no longer reach it, otherwise restyle the focused
+/// linked-bead row with a `▶` marker + bg highlight and shift the modal scroll
+/// so the focused row stays on screen. Runs at render time (after the pure
+/// `build_content`), so the section model stays free of focus state.
+fn apply_link_focus(app: &mut App, content: &mut DetailContent, rect: Rect) {
+    if app
+        .detail_link_focus
+        .is_some_and(|i| i >= content.links.len())
+    {
+        app.detail_link_focus = None;
+    }
+    let Some(focus) = app.detail_link_focus else {
+        return;
+    };
+    let Some(&(line_idx, _)) = content.links.get(focus) else {
+        return;
+    };
+    let inner_w = rect.width.saturating_sub(2) as usize;
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    if inner_w < 1 || inner_h < 1 {
+        return;
+    }
+    // Cumulative wrapped-row top of each logical line; shared with
+    // `record_modal_hits` so the focus ring and the click hit-rects agree on
+    // where word-wrap puts each row.
+    let tops = wrapped_tops(&content.lines, inner_w);
+    let top_of_focused = *tops.get(line_idx).unwrap_or(&0);
+    let rows_focused = content
+        .lines
+        .get(line_idx)
+        .map(|l| wrapped_row_count(std::slice::from_ref(l), inner_w))
+        .unwrap_or(1)
+        .max(1);
+    // Bring the focused row into view: if it sits above the viewport, snap the
+    // scroll to its top; if below, push scroll so its bottom meets the viewport
+    // bottom. render_scroll_para clamps any overshoot.
+    if top_of_focused < app.detail_modal_scroll {
+        app.detail_modal_scroll = top_of_focused;
+    } else if top_of_focused + rows_focused > app.detail_modal_scroll + inner_h {
+        app.detail_modal_scroll = top_of_focused + rows_focused - inner_h;
+    }
+    if let Some(line) = content.lines.get_mut(line_idx) {
+        highlight_focused_line(line);
+    }
+}
+
+/// Restyle a focused linked-bead row as a `▶` marker + bg-highlighted body.
+/// Linked rows render as a single span `  {label}` (see `linked_bead_row`), so
+/// the row is rebuilt losslessly: the two-space indent becomes the marker, and
+/// the whole row gets a SURFACE0 background so keyboard focus reads at a glance.
+fn highlight_focused_line(line: &mut Line<'static>) {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let label = text.trim_start();
+    let marker = Span::styled(
+        "▶ ".to_string(),
+        Style::default()
+            .fg(theme::YELLOW)
+            .add_modifier(Modifier::BOLD)
+            .bg(theme::SURFACE0),
+    );
+    let body = Span::styled(
+        label.to_string(),
+        Style::default().fg(theme::SUBTEXT).bg(theme::SURFACE0),
+    );
+    let mut rebuilt = Line::from(vec![marker, body]);
+    rebuilt.style = Style::default().bg(theme::SURFACE0);
+    *line = rebuilt;
 }
 
 /// Map each linked-bead row in `content` to its on-screen rect inside `inner`,
@@ -612,12 +709,7 @@ fn record_modal_hits(
     }
     // Cumulative wrapped-row offset of each logical line (its top screen row
     // before the scroll offset is applied).
-    let mut cum = 0usize;
-    let mut top: Vec<usize> = Vec::with_capacity(content.lines.len());
-    for line in &content.lines {
-        top.push(cum);
-        cum += wrapped_row_count(std::slice::from_ref(line), width);
-    }
+    let top = wrapped_tops(&content.lines, width);
     let height = inner.height as isize;
     for (idx, id) in &content.links {
         let start = top.get(*idx).copied().unwrap_or(usize::MAX);

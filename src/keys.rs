@@ -17,6 +17,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("1-9", "jump to status group N (not in Frontier)"),
         ("[ ]", "jump to prev / next status group (not in Frontier)"),
         ("Enter", "open detail"),
+        ("f / ⏎", "detail modal: focus next linked bead / jump to it"),
         ("Space / L", "frontier: open the launch picker"),
         (
             "Enter · Ctrl+Enter",
@@ -211,10 +212,15 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     // 1d) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
-    // Home/End scroll it, Esc closes it, q quits, and y/[copy] copy the id.
-    // Every board-scoped key (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...)
-    // falls through inert so the board never moves behind the modal. Clicking a
-    // linked-bead row still jumps (handled in `handle_mouse`).
+    // Home/End scroll it, Esc closes it, q quits, y/[copy] copy the id, f cycles
+    // keyboard focus among the linked beads (Parent / Blocked by / Blocks), and
+    // Enter jumps to the focused link (or engages focus on the first link if
+    // none is focused yet). Every board-scoped key (h/l, 1-9, [], K/Tab, v, o,
+    // g, F, /, r, a, d, ...) falls through inert so the board never moves behind
+    // the modal. The keyboard scheme is chosen in herdr-beads-eeo.10: f/Enter is
+    // US18-safe (Tab/K are banned) and collision-free with the eeo.8 action keys
+    // (c/x/p/s/n/m/e). Esc always closes the modal (the spec's "Esc closes it");
+    // scroll keys (or f) clear the focus ring without closing.
     if app.detail_modal {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
@@ -226,6 +232,16 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::Home => app.scroll_modal_top(),
             KeyCode::End => app.scroll_modal_end(),
             KeyCode::Char('y') => app.copy_detail_id(),
+            KeyCode::Char('f') => app.focus_next_link(),
+            KeyCode::Enter => {
+                if app.detail_link_focus.is_some() {
+                    app.activate_focused_link();
+                } else {
+                    // Engage focus on the first link so a double-Enter jumps to
+                    // it (the common single-link case) without a separate key.
+                    app.focus_next_link();
+                }
+            }
             _ => {}
         }
         return;

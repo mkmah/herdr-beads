@@ -105,6 +105,11 @@ pub struct App {
     /// The bead id the scroll offsets currently apply to; changing the
     /// selection resets both offsets (scroll is per open, not remembered).
     detail_scroll_id: Option<String>,
+    /// Keyboard focus index into the modal's linked-bead rows (Parent ↑ /
+    /// Blocked by ← / Blocks →). `f` cycles it, `Enter` jumps to the focused
+    /// row, scroll/Esc clears it. None = no keyboard link focus (click still
+    /// works). See herdr-beads-eeo.10 for the scheme rationale.
+    pub detail_link_focus: Option<usize>,
     pub input: Option<Input>,
     pub create_form: Option<CreateForm>,
     /// The Frontier launch picker (open when a launch is in flight). It is a
@@ -152,6 +157,7 @@ impl App {
             detail_modal_scroll: 0,
             detail_side_scroll: 0,
             detail_scroll_id: None,
+            detail_link_focus: None,
             input: None,
             create_form: None,
             launch_picker: None,
@@ -354,6 +360,7 @@ impl App {
             self.detail_scroll_id = self.selected.clone();
             self.detail_modal_scroll = 0;
             self.detail_side_scroll = 0;
+            self.detail_link_focus = None;
         }
         if let Some(id) = self.selected.clone() {
             if !self.detail_cache.contains_key(&id) {
@@ -912,6 +919,7 @@ impl App {
     pub fn open_detail(&mut self) {
         self.detail_modal = true;
         self.detail_modal_scroll = 0;
+        self.detail_link_focus = None;
         self.refresh_detail();
     }
 
@@ -934,12 +942,15 @@ impl App {
     pub fn close_detail(&mut self) {
         self.detail_modal = false;
         self.detail_modal_scroll = 0;
+        self.detail_link_focus = None;
     }
 
     /// Step the modal's scroll by whole wrapped rows (`delta`), clamped against
-    /// the rendered height when next drawn.
+    /// the rendered height when next drawn. Scrolling exits keyboard link-focus
+    /// mode (the user left link navigation).
     pub fn scroll_modal(&mut self, delta: isize) {
         self.detail_modal_scroll = self.detail_modal_scroll.saturating_add_signed(delta);
+        self.detail_link_focus = None;
     }
 
     /// Page the modal's scroll up/down by the rendered inner height.
@@ -954,11 +965,13 @@ impl App {
 
     pub fn scroll_modal_top(&mut self) {
         self.detail_modal_scroll = 0;
+        self.detail_link_focus = None;
     }
 
     /// Jump to the bottom; the exact max is clamped in render.
     pub fn scroll_modal_end(&mut self) {
         self.detail_modal_scroll = usize::MAX;
+        self.detail_link_focus = None;
     }
 
     // -------------------------------------------------------- detail interact
@@ -979,7 +992,51 @@ impl App {
     /// is left open (it is never closed by `select`), and `select` drives
     /// `refresh_detail`, so the next draw reopens the Detail on this bead.
     pub fn jump_to_link(&mut self, id: String) {
+        self.detail_link_focus = None;
         self.select(id);
+    }
+
+    /// Cycle keyboard focus forward through the modal's linked-bead rows
+    /// (engages at the first row if none is focused; wraps at the end). No-op
+    /// when the shown bead has no links. The focused row is brought into view
+    /// by the next render.
+    pub fn focus_next_link(&mut self) {
+        let Some(b) = self.detail_bead() else {
+            return;
+        };
+        let ids = crate::views::detail::link_ids(&b);
+        if ids.is_empty() {
+            return;
+        }
+        let next = match self.detail_link_focus {
+            None => 0,
+            Some(i) => (i + 1) % ids.len(),
+        };
+        self.detail_link_focus = Some(next);
+    }
+
+    /// Jump to the keyboard-focused linked bead (the `Enter` action). Returns
+    /// true when a jump happened, false when nothing was focused. Always clears
+    /// focus afterward.
+    pub fn activate_focused_link(&mut self) -> bool {
+        let (id, idx) = match self.detail_link_focus {
+            Some(i) => (self.detail_bead(), i),
+            None => return false,
+        };
+        let Some(b) = id else {
+            self.detail_link_focus = None;
+            return false;
+        };
+        let ids = crate::views::detail::link_ids(&b);
+        let target = match ids.get(idx) {
+            Some(t) => t.clone(),
+            None => {
+                self.detail_link_focus = None;
+                return false;
+            }
+        };
+        self.jump_to_link(target);
+        true
     }
 
     /// Route a mouse-wheel event: scroll the modal while it is open, the
@@ -1760,16 +1817,215 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_inert_inside_the_modal_so_it_cannot_jump() {
+    fn enter_engages_focus_on_first_press_without_jumping() {
+        // herdr-beads-eeo.10: Enter is no longer inert. The first Enter engages
+        // keyboard focus on the first linked bead (the ring appears); a second
+        // Enter on the focused row jumps. So a single Enter must move focus but
+        // never the board selection.
         use crate::keys::handle_key;
         let mut app = linked_detail_app();
         draw(&mut app, 80, 24);
         let before = app.selected.clone();
         handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.selected, before, "first Enter must not jump yet");
         assert_eq!(
-            app.selected, before,
-            "Enter must stay inert in the modal (parent US18) until a keyboard-jump key is chosen"
+            app.detail_link_focus,
+            Some(0),
+            "first Enter engages focus on the first link"
         );
         assert!(app.detail_modal, "modal stays open");
+    }
+
+    // ---- keyboard link navigation: f cycles, Enter jumps (eeo.10) -----------
+
+    #[test]
+    fn f_key_cycles_focus_through_linked_bead_rows_wrapping() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        assert_eq!(app.detail_link_focus, None, "starts unfocused");
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, Some(0), "first f engages link 0");
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, Some(1), "second f moves to link 1");
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, Some(2), "third f moves to link 2");
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(
+            app.detail_link_focus,
+            Some(0),
+            "f wraps back to the first link"
+        );
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("cur-1"),
+            "cycling focus must not move the board selection"
+        );
+        assert!(app.detail_modal, "modal stays open while cycling focus");
+    }
+
+    #[test]
+    fn enter_on_a_focused_link_jumps_and_keeps_the_modal_open() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        // f, f -> focus the Blocked-by link (index 1 = blk-1).
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, Some(1));
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("blk-1"),
+            "Enter jumps the board to the focused link"
+        );
+        assert!(app.detail_modal, "the modal stays open across the jump");
+        assert_eq!(
+            app.detail_bead().as_ref().map(|b| b.id.clone()),
+            Some("blk-1".into()),
+            "Detail reopens on the jumped-to bead"
+        );
+        assert_eq!(
+            app.detail_link_focus, None,
+            "focus clears after a jump so the new bead starts fresh"
+        );
+    }
+
+    #[test]
+    fn f_and_enter_are_noops_when_the_bead_has_no_links() {
+        use crate::keys::handle_key;
+        let mut app = detail_app(); // open-1 has no relations
+        draw(&mut app, 80, 24);
+        let before = app.selected.clone();
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, None, "no links -> f does nothing");
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.detail_link_focus, None,
+            "no links -> Enter does nothing"
+        );
+        assert_eq!(
+            app.selected, before,
+            "no links -> nothing can jump the board"
+        );
+        assert!(app.detail_modal, "modal stays open");
+    }
+
+    #[test]
+    fn esc_closes_the_modal_and_clears_link_focus() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert!(app.detail_link_focus.is_some());
+        // Esc closes the modal outright (the spec's "Esc closes it"); closing
+        // resets focus as a side effect. Scroll keys clear focus without closing
+        // for the user who only wants to leave link-nav mode.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(
+            !app.detail_modal,
+            "Esc closes the modal even with focus set"
+        );
+        assert_eq!(
+            app.detail_link_focus, None,
+            "closing the modal clears focus"
+        );
+    }
+
+    #[test]
+    fn scrolling_clears_keyboard_link_focus() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert!(app.detail_link_focus.is_some());
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(
+            app.detail_link_focus, None,
+            "scrolling exits keyboard link-focus mode without closing the modal"
+        );
+        assert!(app.detail_modal, "scroll keeps the modal open");
+        // Home/End also clear focus.
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert!(app.detail_link_focus.is_some());
+        handle_key(&mut app, key(KeyCode::End));
+        assert_eq!(app.detail_link_focus, None, "End clears focus");
+    }
+
+    #[test]
+    fn focused_link_row_renders_a_focus_marker_when_engaged_by_key() {
+        // Closes the loop the spec asks for (AC3): drive focus through the
+        // key-handling seam (handle_key) and assert the render seam shows the
+        // ▶ ring on the focused row.
+        use crate::keys::handle_key;
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = linked_detail_app();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text_unfocused: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!text_unfocused.contains('▶'), "no ring before focus is set");
+        // f via the key seam engages focus; the next render must show the ring.
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        assert_eq!(app.detail_link_focus, Some(0));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text_focused: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text_focused.contains('▶'),
+            "the ▶ ring must render after f engages focus: {text_focused}"
+        );
+        // The ring sits on the first link (parent-1), so the marker is followed
+        // by that id — proving focus landed on the right row, not just anywhere.
+        assert!(
+            text_focused.contains("▶ parent-1"),
+            "ring should mark the first linked row (parent-1): {text_focused}"
+        );
+    }
+
+    #[test]
+    fn focus_scroll_brings_an_offscreen_link_into_view() {
+        use crate::keys::handle_key;
+        // A tall bead whose linked rows sit below the fold: engaging focus must
+        // scroll the modal so the focused row lands on screen.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut tall = bead("tall", "open");
+        tall.description = "line\n\n".repeat(40);
+        tall.dependencies.push(Dependency {
+            id: Some("dep-link".into()),
+            title: Some("Down".into()),
+            edge_kind: Some("blocks".into()),
+            ..Default::default()
+        });
+        let dep = bead("dep-link", "open");
+        app.beads = vec![tall.clone(), dep.clone()];
+        app.detail_cache.insert("tall".into(), tall);
+        app.detail_cache.insert("dep-link".into(), dep);
+        app.selected = Some("tall".into());
+        app.open_detail();
+        draw(&mut app, 80, 24);
+        let scrolled_before = app.detail_modal_scroll;
+        // f engages focus on the only link (dep-link), which is far below.
+        handle_key(&mut app, key(KeyCode::Char('f')));
+        draw(&mut app, 80, 24);
+        assert!(
+            app.detail_modal_scroll > scrolled_before,
+            "engaging an offscreen link must scroll the modal to reveal it"
+        );
+        assert_eq!(
+            app.detail_link_focus,
+            Some(0),
+            "focus engaged on the only link"
+        );
     }
 }
