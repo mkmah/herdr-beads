@@ -82,6 +82,10 @@ pub struct Bead {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    /// The `Notes` body, when `bd show --long` carries one. Optional so the
+    /// list shape (which never emits notes) still parses.
+    #[serde(default)]
+    pub notes: Option<String>,
     #[serde(default = "default_status")]
     pub status: String,
     #[serde(default)]

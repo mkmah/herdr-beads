@@ -6,6 +6,7 @@ pub mod detail;
 pub mod frontier;
 pub mod kanban;
 pub mod list;
+pub mod markdown;
 pub mod table;
 
 use crate::app::App;

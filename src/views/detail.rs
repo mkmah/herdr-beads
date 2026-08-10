@@ -18,6 +18,17 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+/// A section title (Description/Notes/Dependencies): bold blue so it reads as a
+/// UI chrome label, distinct from markdown headings rendered in yellow.
+fn section_title(title: String) -> Line<'static> {
+    Line::from(Span::styled(
+        title,
+        Style::default()
+            .fg(theme::BLUE)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
 pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -57,20 +68,23 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     }
     lines.push(Line::raw(""));
     if !b.description.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Description",
-            Style::default().fg(theme::YELLOW),
-        )));
-        lines.push(Line::from(Span::styled(
-            b.description.clone(),
-            Style::default().fg(theme::SUBTEXT),
-        )));
+        lines.push(section_title("Description".to_string()));
+        lines.push(Line::raw(""));
+        lines.extend(super::markdown::render_markdown(&b.description));
         lines.push(Line::raw(""));
     }
+    if let Some(n) = b.notes.as_deref().map(str::trim) {
+        if !n.is_empty() {
+            lines.push(section_title("Notes".to_string()));
+            lines.push(Line::raw(""));
+            lines.extend(super::markdown::render_markdown(n));
+            lines.push(Line::raw(""));
+        }
+    }
     if !b.dependencies.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("Dependencies ({})", b.dependencies.len()),
-            Style::default().fg(theme::YELLOW),
+        lines.push(section_title(format!(
+            "Dependencies ({})",
+            b.dependencies.len()
         )));
         for d in &b.dependencies {
             lines.push(Line::from(Span::styled(
@@ -273,4 +287,149 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
         &mut app.detail_modal_scroll,
     );
     app.hits.modal_height = height;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bd::types::Bead;
+
+    /// Flatten every line's spans into one string (newline per line), mirroring
+    /// how Paragraph would lay them out.
+    fn flat(lines: &[Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn bead(description: &str, notes: Option<&str>) -> Bead {
+        Bead {
+            id: "b-1".into(),
+            title: "Title".into(),
+            description: description.into(),
+            notes: notes.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn description_and_notes_render_as_markdown_not_raw_source() {
+        let md = "## Question\n\n- alpha\n- beta\n\n`code` and **bold**.";
+        let lines = build_lines(&bead(md, None));
+        let s = flat(&lines);
+        assert!(s.contains("Description"), "{s}");
+        assert!(s.contains("Question"), "{s}");
+        assert!(s.contains("• alpha"), "{s}");
+        assert!(s.contains("• beta"), "{s}");
+        assert!(s.contains("code and bold."), "{s}");
+        assert!(!s.contains("##"), "raw heading markers leaked: {s}");
+        assert!(!s.contains("- alpha"), "raw bullet marker leaked: {s}");
+        assert!(!s.contains("**"), "raw strong markers leaked: {s}");
+        assert!(!s.contains('`'), "raw code markers leaked: {s}");
+    }
+
+    #[test]
+    fn notes_render_under_their_own_section() {
+        let lines = build_lines(&bead("body", Some("## Note body\n\n- one")));
+        let s = flat(&lines);
+        assert!(s.contains("Notes"), "{s}");
+        assert!(s.contains("Note body"), "{s}");
+        assert!(s.contains("• one"), "{s}");
+        assert!(!s.contains("##"), "raw heading markers leaked: {s}");
+        assert!(s.contains("Description"), "description still first: {s}");
+    }
+
+    #[test]
+    fn absent_notes_omit_the_notes_section() {
+        let lines = build_lines(&bead("body", None));
+        assert!(
+            !flat(&lines).contains("Notes"),
+            "empty notes must not render a section"
+        );
+    }
+
+    #[test]
+    fn fenced_code_block_gets_a_tinted_background() {
+        let md = "```rust\nlet x = 1;\n```";
+        let lines = build_lines(&bead(md, None));
+        let s = flat(&lines);
+        assert!(s.contains("let x = 1;"), "{s}");
+        assert!(!s.contains("rust"), "language tag must not render: {s}");
+        assert!(!s.contains('`'), "fence markers leaked: {s}");
+        let code_line = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|sp| sp.content.contains("let x = 1;")))
+            .expect("a code line");
+        let code_span = code_line
+            .spans
+            .iter()
+            .find(|sp| sp.content.contains("let x = 1;"))
+            .unwrap();
+        assert_eq!(
+            code_span.style.bg,
+            Some(theme::SURFACE1),
+            "fenced code needs a tinted background"
+        );
+    }
+
+    #[test]
+    fn description_with_plain_text_still_renders() {
+        let s = flat(&build_lines(&bead("Just some words.", None)));
+        assert!(s.contains("Just some words."), "{s}");
+    }
+
+    #[test]
+    fn paragraphs_separated_by_blank_lines_stay_gapped() {
+        let lines = build_lines(&bead("first paragraph\n\nsecond paragraph", None));
+        let flattened: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let first = flattened
+            .iter()
+            .position(|l| l.contains("first paragraph"))
+            .expect("first paragraph line");
+        let second = flattened
+            .iter()
+            .position(|l| l.contains("second paragraph"))
+            .expect("second paragraph line");
+        assert!(
+            second > first + 1,
+            "blank line between paragraphs missing: {flattened:?}"
+        );
+    }
+
+    #[test]
+    fn section_titles_are_followed_by_a_blank_line() {
+        let lines = build_lines(&bead("body text", None));
+        let flattened: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let title = flattened
+            .iter()
+            .position(|l| l == "Description")
+            .expect("Description title line");
+        assert!(
+            flattened.get(title + 1).is_some_and(|l| l.is_empty()),
+            "blank line after section title missing: {flattened:?}"
+        );
+    }
 }
