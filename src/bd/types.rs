@@ -1,11 +1,14 @@
 //! Serde types mirroring `bd ... --json` output (bd 1.1.0).
 //!
 //! `bd list --json` and `bd ready --json` return a flat array of issues.
-//! `bd show <id> --json` returns a one-element array whose `dependencies`
-//! entries are FULL issue objects (with `id`/`title`), whereas in `list` the
+//! `bd show <id> --json --include-comments --include-dependents --long`
+//! returns a one-element array whose `dependencies` and `dependents` entries
+//! are FULL issue objects (with `id`/`title`), whereas in `list` the
 //! `dependencies` entries are edge records (`issue_id`/`depends_on_id`/`type`).
-//! Every field is optional-tolerant so both shapes parse.
-//! Some fields exist only to be deserialized (schema completeness).
+//! The edge kind comes under both spellings: `type` (list form) and
+//! `dependency_type` (show form). Every field is optional-tolerant so both
+//! shapes parse. Some fields exist only to be deserialized (schema
+//! completeness).
 #![allow(dead_code)]
 
 use serde::{Deserialize, Deserializer};
@@ -45,6 +48,8 @@ pub struct Dependency {
     pub depends_on_id: Option<String>,
     #[serde(rename = "type", default)]
     pub dep_type: Option<String>,
+    #[serde(rename = "dependency_type", default)]
+    pub edge_kind: Option<String>,
     // expanded form (show): a full issue
     #[serde(default)]
     pub id: Option<String>,
@@ -60,12 +65,15 @@ impl Dependency {
         self.depends_on_id.as_deref().or(self.id.as_deref())
     }
 
+    /// The edge kind (`blocks`, `depends-on`, `hard`, `parent-child`, …),
+    /// under whichever spelling the shape used: `type` (list form) or
+    /// `dependency_type` (show form).
+    pub fn kind(&self) -> Option<&str> {
+        self.dep_type.as_deref().or(self.edge_kind.as_deref())
+    }
+
     pub fn label(&self) -> String {
-        match (
-            self.other_id(),
-            self.title.as_deref(),
-            self.dep_type.as_deref(),
-        ) {
+        match (self.other_id(), self.title.as_deref(), self.kind()) {
             (Some(id), Some(t), Some(k)) => format!("{k}: {id} - {t}"),
             (Some(id), Some(t), None) => format!("{id} - {t}"),
             (Some(id), None, Some(k)) => format!("{k}: {id}"),
@@ -73,6 +81,22 @@ impl Dependency {
             _ => "(dependency)".to_string(),
         }
     }
+}
+
+/// A single comment from `bd show --include-comments`: `{id, issue_id,
+/// author, text, created_at}`. Fields are optional-tolerant like the rest.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Comment {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub issue_id: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -94,12 +118,34 @@ pub struct Bead {
     pub issue_type: String,
     #[serde(default)]
     pub owner: Option<String>,
+    /// Short assignee name as bd reports it in `show` (local-part, no email
+    /// domain). `assignee()` still favours the owner-derived computation when
+    /// this is absent.
+    #[serde(rename = "assignee", default)]
+    pub assignee_alias: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    /// Who created the bead (`bd show --long`).
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    /// Why a closed bead was closed / why a reopened bead reopened.
+    #[serde(default)]
+    pub close_reason: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
+    /// The beads that depend on this one (`bd show --include-dependents`),
+    /// full issue objects carrying the edge `dependency_type`.
+    #[serde(default)]
+    pub dependents: Vec<Dependency>,
+    /// The comment thread (`bd show --include-comments`).
+    #[serde(default)]
+    pub comments: Vec<Comment>,
     #[serde(default)]
     pub dependency_count: u32,
     #[serde(default)]
@@ -121,8 +167,14 @@ fn default_labels() -> Vec<String> {
 }
 
 impl Bead {
-    /// Short assignee (local-part of the owner email, or "-").
+    /// Short assignee (local-part of the owner email, or the `assignee` field
+    /// from `show`, or "-").
     pub fn assignee(&self) -> &str {
+        if let Some(a) = self.assignee_alias.as_deref() {
+            if !a.is_empty() {
+                return a;
+            }
+        }
         match &self.owner {
             Some(o) if !o.is_empty() => o.split('@').next().unwrap_or(o),
             _ => "-",
@@ -142,7 +194,7 @@ impl Bead {
     /// type `parent-child`), never as a field.
     pub fn parent_id(&self) -> Option<&str> {
         self.dependencies.iter().find_map(|d| {
-            if d.dep_type.as_deref() == Some("parent-child") {
+            if d.kind() == Some("parent-child") {
                 d.other_id()
             } else {
                 None
@@ -157,8 +209,7 @@ impl Bead {
     /// The blocking edges only (dependencies of kind blocks / depends-on).
     pub fn blocking_deps(&self) -> impl Iterator<Item = &Dependency> {
         self.dependencies.iter().filter(|d| {
-            d.dep_type
-                .as_deref()
+            d.kind()
                 .map(|t| t == "blocks" || t == "depends-on" || t == "hard")
                 .unwrap_or(true)
         })

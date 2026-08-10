@@ -68,8 +68,25 @@ pub fn load(scope: Scope, _include_closed: bool) -> Result<Vec<Bead>> {
     parse_list(&run(scope, &["list", "--all", "--json"])?)
 }
 
+/// Fetch one bead's full rich payload: `bd show <id> --json
+/// --include-comments --include-dependents --long`. `--include-comments`
+/// fills `comments[]`, `--include-dependents` fills `dependents[]`, and
+/// `--long` adds `notes`, `created_by`, `started_at`, `closed_at`,
+/// `close_reason`, and the expanded dependency edges (with the
+/// `dependency_type` spelling). Callers cache per-id; do not call here on
+/// every tick.
 pub fn show(scope: Scope, id: &str) -> Result<Option<Bead>> {
-    let v = parse_list(&run(scope, &["show", id, "--json"])?)?;
+    let v = parse_list(&run(
+        scope,
+        &[
+            "show",
+            id,
+            "--json",
+            "--include-comments",
+            "--include-dependents",
+            "--long",
+        ],
+    )?)?;
     Ok(v.into_iter().next())
 }
 
@@ -221,6 +238,55 @@ mod tests {
             // In `show`, deps are expanded issues (id/title); either identifies them.
             assert!(d.other_id().is_some() || d.title.is_some());
         }
+    }
+
+    #[test]
+    fn parses_show_rich_fixture_with_rich_fields() {
+        let s = include_str!("../../tests/fixtures/show-rich.json");
+        let beads = parse_list(s).expect("show-rich.json parses");
+        let b = &beads[0];
+        assert!(
+            b.notes.as_deref().is_some(),
+            "notes missing from show-rich.json"
+        );
+        assert!(
+            b.created_by.as_deref().is_some(),
+            "created_by missing from show-rich.json"
+        );
+        assert!(
+            b.close_reason.as_deref().is_some(),
+            "close_reason missing from show-rich.json"
+        );
+        assert!(
+            b.closed_at.as_deref().is_some(),
+            "closed_at missing from show-rich.json"
+        );
+        assert!(
+            b.started_at.as_deref().is_some(),
+            "started_at missing from show-rich.json"
+        );
+        assert!(
+            b.assignee_alias.as_deref().is_some(),
+            "assignee missing from show-rich.json"
+        );
+        assert_eq!(b.assignee(), "user");
+        assert_eq!(b.comments.len(), 1, "comments[] should deserialize");
+        assert_eq!(b.dependents.len(), 1, "dependents[] should deserialize");
+        assert_eq!(b.dependents[0].other_id(), Some("rich-4"));
+    }
+
+    #[test]
+    fn dependency_kind_reads_both_edge_spellings() {
+        let s = include_str!("../../tests/fixtures/show-rich.json");
+        let beads = parse_list(s).expect("show-rich.json parses");
+        let deps = &beads[0].dependencies;
+        // dependency_type (show form) and type (list form) both yield the kind.
+        assert_eq!(deps[0].kind(), Some("blocks"));
+        assert_eq!(deps[1].kind(), Some("parent-child"));
+        // parent_id() works off the list-spelling edge; blocking_deps() filters
+        // off the show-spelling edge.
+        assert_eq!(beads[0].parent_id(), Some("rich-3"));
+        assert_eq!(beads[0].blocking_deps().count(), 1);
     }
 
     #[test]
