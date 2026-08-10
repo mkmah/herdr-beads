@@ -7,11 +7,11 @@
 //! only when content overflows.
 
 use crate::app::App;
-use crate::bd::types::{Bead, Dependency};
+use crate::bd::types::{Bead, Comment, Dependency};
 use crate::model::{status_glyph, status_label};
 use crate::ui::theme;
 use crate::ui::widgets::centered_rect;
-use chrono::{DateTime, Datelike, Local, Timelike};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -163,6 +163,41 @@ fn local_time(rfc3339: &str) -> Option<String> {
     Some(format_local(&dt.with_timezone(&Local), now_year))
 }
 
+/// Relative age of a RFC3339 timestamp, e.g. `3h ago`, `5m ago`, `2d ago`,
+/// `just now`. Used to pair recency with the absolute local time in the
+/// comments thread. Returns `None` when the input is not parseable RFC3339;
+/// a future timestamp (clock skew) reads as `just now`.
+fn relative_age(rfc3339: &str) -> Option<String> {
+    let then = DateTime::parse_from_rfc3339(rfc3339)
+        .ok()?
+        .with_timezone(&Utc);
+    let secs = (Utc::now() - then).num_seconds();
+    if secs < 60 {
+        return Some("just now".to_string());
+    }
+    let m = secs / 60;
+    if m < 60 {
+        return Some(format!("{m}m ago"));
+    }
+    let h = m / 60;
+    if h < 24 {
+        return Some(format!("{h}h ago"));
+    }
+    let d = h / 24;
+    if d < 7 {
+        return Some(format!("{d}d ago"));
+    }
+    let w = d / 7;
+    if w < 5 {
+        return Some(format!("{w}w ago"));
+    }
+    let mo = d / 30;
+    if mo < 12 {
+        return Some(format!("{mo}mo ago"));
+    }
+    Some(format!("{}y ago", d / 365))
+}
+
 /// Render a closed bead's close reason, or a reopened bead's reopened state.
 /// Returns `None` when the bead is neither closed-with-reason nor reopened.
 /// A bead counts as reopened when it carries a `closed_at` timestamp but its
@@ -266,7 +301,51 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     push_section(&mut lines, "Parent ↑", &parent);
     push_section(&mut lines, "Blocked by ←", &blocked);
     push_section(&mut lines, "Blocks →", &blocks);
+    push_comments(&mut lines, &b.comments);
     lines
+}
+
+/// Render the comment thread: each comment shows its author plus a relative-
+/// absolute time pair (`3h ago · Fri Aug 8 · 3:04 PM`), then its body as
+/// markdown. An empty thread omits the section entirely.
+fn push_comments(lines: &mut Vec<Line<'static>>, comments: &[Comment]) {
+    if comments.is_empty() {
+        return;
+    }
+    lines.push(section_title("Comments".to_string()));
+    lines.push(Line::raw(""));
+    for c in comments {
+        let author = c
+            .author
+            .as_deref()
+            .map(|a| Bead::local_part(a.trim()))
+            .unwrap_or("-");
+        let mut header: Vec<Span<'static>> = vec![Span::styled(
+            format!("@{author}"),
+            Style::default()
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let mut time_parts: Vec<String> = Vec::new();
+        if let Some(rel) = c.created_at.as_deref().and_then(relative_age) {
+            time_parts.push(rel);
+        }
+        if let Some(abs) = c.created_at.as_deref().and_then(local_time) {
+            time_parts.push(abs);
+        }
+        if !time_parts.is_empty() {
+            header.push(Span::raw(" · "));
+            header.push(Span::styled(
+                time_parts.join(" · "),
+                Style::default().fg(theme::OVERLAY0),
+            ));
+        }
+        lines.push(Line::from(header));
+        if let Some(text) = c.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            lines.extend(super::markdown::render_markdown(text));
+        }
+        lines.push(Line::raw(""));
+    }
 }
 
 fn lines_for(app: &App) -> Vec<Line<'static>> {
@@ -457,7 +536,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bd::types::{Bead, Dependency};
+    use crate::bd::types::{Bead, Comment, Dependency};
 
     /// Flatten every line's spans into one string (newline per line), mirroring
     /// how Paragraph would lay them out.
@@ -834,6 +913,126 @@ mod tests {
         assert!(
             !s.contains("parent-only - "),
             "no title → no dangling dash: {s}"
+        );
+    }
+
+    // ---- comments: thread with author, markdown body, relative time ---------
+
+    /// A comment with author, body, and an RFC3339 timestamp.
+    fn comment(author: &str, text: &str, created_at: &str) -> Comment {
+        Comment {
+            author: Some(author.into()),
+            text: Some(text.into()),
+            created_at: Some(created_at.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn comments_section_renders_author_relative_and_absolute_time() {
+        let now = chrono::Utc::now();
+        let ts = (now - chrono::Duration::hours(3)).to_rfc3339();
+        let mut b = bead("body", None);
+        b.comments.push(comment("alice", "Looks good.", &ts));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Comments"), "Comments header missing: {s}");
+        assert!(s.contains("@alice"), "author missing: {s}");
+        assert!(s.contains("3h ago"), "expected 3h ago relative age: {s}");
+        assert!(s.contains("·"), "expected · separator: {s}");
+        assert!(
+            s.contains("AM") || s.contains("PM"),
+            "expected absolute local 12h time: {s}"
+        );
+        assert!(!s.contains("+00:00"), "raw RFC3339 offset leaked: {s}");
+    }
+
+    #[test]
+    fn comment_body_renders_as_markdown() {
+        let mut b = bead("body", None);
+        b.comments.push(comment(
+            "bob",
+            "## Notes\n\n- one\n- two\n\n`code`",
+            "2026-06-15T12:00:00Z",
+        ));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Notes"), "heading text should render: {s}");
+        assert!(s.contains("• one"), "list bullet should render: {s}");
+        assert!(s.contains("• two"), "list bullet should render: {s}");
+        assert!(s.contains("code"), "inline code text should render: {s}");
+        assert!(!s.contains("##"), "raw heading markers leaked: {s}");
+        assert!(!s.contains('`'), "raw code markers leaked: {s}");
+    }
+
+    #[test]
+    fn multiple_comments_render_in_thread_order() {
+        let mut b = bead("body", None);
+        b.comments
+            .push(comment("alice", "first comment", "2026-06-15T10:00:00Z"));
+        b.comments
+            .push(comment("bob", "second comment", "2026-06-15T12:00:00Z"));
+        let s = flat(&build_lines(&b));
+        let first = s.find("first comment").expect("first comment");
+        let second = s.find("second comment").expect("second comment");
+        assert!(first < second, "comments must keep thread order: {s}");
+        assert!(
+            s.contains("@alice") && s.contains("@bob"),
+            "both authors missing: {s}"
+        );
+    }
+
+    #[test]
+    fn comment_author_trims_email_domain() {
+        let mut b = bead("body", None);
+        b.comments.push(comment(
+            " commenter@example.com ",
+            "hi",
+            "2026-06-15T12:00:00Z",
+        ));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("@commenter"), "local-part should show: {s}");
+        assert!(
+            !s.contains("@commenter@example.com"),
+            "email domain should be trimmed: {s}"
+        );
+    }
+
+    #[test]
+    fn absent_comments_omit_the_comments_section() {
+        let s = flat(&build_lines(&bead("body", None)));
+        assert!(
+            !s.contains("Comments"),
+            "no comments → no Comments section: {s}"
+        );
+    }
+
+    #[test]
+    fn comment_without_timestamp_still_renders_author_and_body() {
+        let mut b = bead("body", None);
+        b.comments.push(Comment {
+            author: Some("alice".into()),
+            text: Some("no timestamp".into()),
+            ..Default::default()
+        });
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("@alice"), "author should still show: {s}");
+        assert!(s.contains("no timestamp"), "body should still show: {s}");
+    }
+
+    /// End-to-end through the section-builder seam using the rich show fixture:
+    /// proves the real `bd show` comment shape parses and renders.
+    #[test]
+    fn comments_render_from_the_rich_show_fixture() {
+        let raw = include_str!("../../tests/fixtures/show-rich.json");
+        let beads = crate::bd::parse_list(raw).expect("show-rich.json parses");
+        let s = flat(&build_lines(&beads[0]));
+        assert!(s.contains("Comments"), "Comments header missing: {s}");
+        assert!(s.contains("@user"), "comment author missing: {s}");
+        assert!(s.contains("Looks good."), "comment body missing: {s}");
+        assert!(s.contains("ago"), "relative age missing: {s}");
+        assert!(s.contains("·"), "absolute time separator missing: {s}");
+        assert!(
+            !s.contains("2026-01-02T18:05:00Z"),
+            "raw RFC3339 comment timestamp leaked: {s}"
         );
     }
 }
