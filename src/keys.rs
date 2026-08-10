@@ -36,6 +36,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ),
         ("e", "edit selected bead (reopens the form)"),
         ("s", "set status (then pick 1-9)"),
+        ("(in Detail modal)", "c/x/p/s/n/m/e act on the shown bead"),
         ("F", "focus: show only this status group"),
         ("o", "table: cycle sort (status/priority/changed)"),
         ("/", "filter  (Esc clears it)"),
@@ -211,16 +212,31 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // 1d) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
+    // 1d) Status picker: a digit sets the selected bead's status; anything else
+    // cancels. Placed ABOVE the Detail modal so an `s` pressed inside the modal
+    // (which arms status_pick) captures the next digit before the modal swallows
+    // it — the picker is a sub-overlay that stacks over the modal (eeo.8).
+    if app.status_pick {
+        match key.code {
+            KeyCode::Char(c @ '1'..='9') => app.pick_status((c as u8 - b'1') as usize),
+            _ => app.status_pick = false,
+        }
+        return;
+    }
+
+    // 1e) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
     // Home/End scroll it, Esc closes it, q quits, y/[copy] copy the id, f cycles
     // keyboard focus among the linked beads (Parent / Blocked by / Blocks), and
     // Enter jumps to the focused link (or engages focus on the first link if
-    // none is focused yet). Every board-scoped key (h/l, 1-9, [], K/Tab, v, o,
-    // g, F, /, r, a, d, ...) falls through inert so the board never moves behind
-    // the modal. The keyboard scheme is chosen in herdr-beads-eeo.10: f/Enter is
-    // US18-safe (Tab/K are banned) and collision-free with the eeo.8 action keys
-    // (c/x/p/s/n/m/e). Esc always closes the modal (the spec's "Esc closes it");
-    // scroll keys (or f) clear the focus ring without closing.
+    // none is focused yet). The action keys c/x/p/s/n/m/e act on the shown bead
+    // (eeo.8): each opens its sub-overlay (input prompt / status picker / edit
+    // form) which stacks above the modal, and whose Esc returns to the still-open
+    // modal. Only the modal's own Esc closes it. Every other board-scoped key
+    // (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...) falls through inert so
+    // the board never moves behind the modal. The keyboard scheme is chosen in
+    // herdr-beads-eeo.10: f/Enter are US18-safe (Tab/K are banned) and
+    // collision-free with the eeo.8 action keys. Scroll keys (or f) clear the
+    // focus ring without closing.
     if app.detail_modal {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
@@ -242,6 +258,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                     app.focus_next_link();
                 }
             }
+            // ---- action keys (eeo.8): act on the shown bead, keep modal open ----
+            KeyCode::Char('c') => app.claim_selected(),
+            KeyCode::Char('x') => app.open_bead_input(InputKind::CloseReason),
+            KeyCode::Char('p') => app.open_bead_input(InputKind::Priority),
+            KeyCode::Char('n') => app.open_bead_input(InputKind::Note),
+            KeyCode::Char('m') => app.open_bead_input(InputKind::Comment),
+            KeyCode::Char('s') => {
+                if app.selected.is_some() {
+                    app.status_pick = true;
+                }
+            }
+            KeyCode::Char('e') => app.open_edit_form(),
             _ => {}
         }
         return;
@@ -250,15 +278,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     // 2) Help overlay: any key closes it.
     if app.show_help {
         app.show_help = false;
-        return;
-    }
-
-    // 2b) Status picker: a digit sets the selected bead's status; anything else cancels.
-    if app.status_pick {
-        match key.code {
-            KeyCode::Char(c @ '1'..='9') => app.pick_status((c as u8 - b'1') as usize),
-            _ => app.status_pick = false,
-        }
         return;
     }
 

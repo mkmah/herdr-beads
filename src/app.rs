@@ -193,7 +193,11 @@ impl App {
         }
         self.blocked = bd::blocked_ids(self.scope).unwrap_or_default();
         self.detail_cache.clear();
-        self.detail_scroll_id = None;
+        // detail_scroll_id is deliberately NOT reset here. refresh_detail already
+        // resets scroll+focus when the selection actually changes (selected !=
+        // detail_scroll_id); keeping the id lets a modal action that reloads the
+        // SAME bead (claim/priority/status) preserve the user's scroll position
+        // (US16), while a selection move still resets as expected.
         self.ensure_selected();
         self.refresh_detail();
     }
@@ -797,6 +801,18 @@ impl App {
         match launcher::copy_command(&p.command) {
             Ok(()) => self.status_msg = "command copied".into(),
             Err(e) => self.status_msg = format!("copy error: {e}"),
+        }
+    }
+
+    /// Open a text-prompt overlay for the shown bead (the modal's action keys
+    /// x/p/n/m). The `kind` constructor receives the bead id; the prompt stacks
+    /// over the modal and its Esc returns to it (eeo.8).
+    pub(crate) fn open_bead_input<F>(&mut self, kind: F)
+    where
+        F: FnOnce(String) -> InputKind,
+    {
+        if let Some(id) = self.selected.clone() {
+            self.open_input(kind(id));
         }
     }
 
@@ -1470,9 +1486,11 @@ mod tests {
         let before_sort = app.sort;
         let before_collapsed = app.collapsed.clone();
 
+        // The board-scoped keys that stay inert while the modal owns the screen.
+        // The action keys (c/x/p/s/n/m/e) are intentionally absent: they act on
+        // the shown bead instead (eeo.8) and are covered by their own tests.
         for c in [
-            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'e', 's', 'c',
-            'n', 'm', 'x', 'G', 'K',
+            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'G', 'K',
         ] {
             handle_key(&mut app, key(KeyCode::Char(c)));
         }
@@ -1486,7 +1504,7 @@ mod tests {
         assert_eq!(app.sort, before_sort);
         assert_eq!(app.collapsed, before_collapsed);
         assert!(app.create_form.is_none(), "a must not open a form");
-        assert!(!app.status_pick, "s must not arm the status picker");
+        assert!(!app.status_pick, "no inert key arms the status picker");
         assert!(!app.should_quit, "q-quit stays out of the inert set");
         assert!(!app.show_closed);
 
@@ -1508,6 +1526,30 @@ mod tests {
         assert_eq!(app.detail_side_scroll, 0, "dock restarts at the top");
         assert_eq!(app.detail_modal_scroll, 0, "modal restarts at the top");
         assert_eq!(app.detail_scroll_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn refresh_detail_preserves_scroll_when_bead_is_unchanged() {
+        // US16: acting on a bead from its Detail must not lose the scroll
+        // position. reload() no longer clears detail_scroll_id, so when a
+        // modal action (claim/priority/status) refreshes the SAME bead,
+        // refresh_detail keeps the scroll and link focus intact.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let b = bead("a", "open");
+        app.beads = vec![b.clone()];
+        app.detail_cache.insert("a".into(), b);
+        app.selected = Some("a".into());
+        app.detail_scroll_id = Some("a".into());
+        app.detail_modal = true;
+        app.detail_modal_scroll = 5;
+        app.detail_link_focus = Some(0);
+        app.refresh_detail();
+        assert_eq!(app.detail_modal_scroll, 5, "scroll preserved on same bead");
+        assert_eq!(
+            app.detail_link_focus,
+            Some(0),
+            "focus preserved on same bead"
+        );
     }
 
     #[test]
@@ -2027,5 +2069,138 @@ mod tests {
             Some(0),
             "focus engaged on the only link"
         );
+    }
+
+    // ---- Detail modal: action keys act on the shown bead (eeo.8) ------------
+
+    #[test]
+    fn c_key_claims_the_shown_bead_and_keeps_the_modal_open() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        let before = app.status_msg.clone();
+        handle_key(&mut app, key(KeyCode::Char('c')));
+        assert!(app.detail_modal, "claim must not close the modal");
+        // c routed to the claim path (bd shells out on a missing test bead →
+        // error), proving the key is no longer inert.
+        assert_ne!(
+            app.status_msg, before,
+            "c should attempt the claim, not fall through inert"
+        );
+    }
+
+    #[test]
+    fn x_key_opens_a_close_reason_prompt_stacked_over_the_modal() {
+        use crate::input::InputKind;
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('x')));
+        let inp = app.input.as_ref().expect("close-reason prompt opened");
+        match &inp.kind {
+            InputKind::CloseReason(id) => assert_eq!(id, "open-1"),
+            other => panic!("expected CloseReason, got {other:?}"),
+        }
+        assert!(app.detail_modal, "modal stays open under the prompt");
+        // Esc returns to the modal (closes only the prompt).
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none(), "Esc closes the prompt");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
+    }
+
+    #[test]
+    fn p_key_opens_a_priority_prompt_stacked_over_the_modal() {
+        use crate::input::InputKind;
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('p')));
+        let inp = app.input.as_ref().expect("priority prompt opened");
+        match &inp.kind {
+            InputKind::Priority(id) => assert_eq!(id, "open-1"),
+            other => panic!("expected Priority, got {other:?}"),
+        }
+        assert!(app.detail_modal, "modal stays open under the prompt");
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none(), "Esc closes the prompt");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
+    }
+
+    #[test]
+    fn n_key_opens_a_note_prompt_stacked_over_the_modal() {
+        use crate::input::InputKind;
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('n')));
+        let inp = app.input.as_ref().expect("note prompt opened");
+        match &inp.kind {
+            InputKind::Note(id) => assert_eq!(id, "open-1"),
+            other => panic!("expected Note, got {other:?}"),
+        }
+        assert!(app.detail_modal, "modal stays open under the prompt");
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none(), "Esc closes the prompt");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
+    }
+
+    #[test]
+    fn m_key_opens_a_comment_prompt_stacked_over_the_modal() {
+        use crate::input::InputKind;
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('m')));
+        let inp = app.input.as_ref().expect("comment prompt opened");
+        match &inp.kind {
+            InputKind::Comment(id) => assert_eq!(id, "open-1"),
+            other => panic!("expected Comment, got {other:?}"),
+        }
+        assert!(app.detail_modal, "modal stays open under the prompt");
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none(), "Esc closes the prompt");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
+    }
+
+    #[test]
+    fn s_key_arms_the_status_picker_stacked_over_the_modal() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('s')));
+        assert!(app.status_pick, "s arms the status picker");
+        assert!(app.detail_modal, "modal stays open under the picker");
+        // Esc cancels the picker back to the still-open modal.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.status_pick, "Esc cancels the status picker");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
+    }
+
+    #[test]
+    fn status_picker_digit_is_captured_over_the_modal() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('s')));
+        assert!(app.status_pick);
+        // A digit routes to pick_status (bd shells out on a missing test bead);
+        // either way the picker is consumed and the modal stays open.
+        handle_key(&mut app, key(KeyCode::Char('1')));
+        assert!(!app.status_pick, "digit consumes the status picker");
+        assert!(app.detail_modal, "modal stays open after picking");
+    }
+
+    #[test]
+    fn e_key_opens_an_edit_form_for_the_shown_bead_over_the_modal() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        handle_key(&mut app, key(KeyCode::Char('e')));
+        let form = app
+            .create_form
+            .as_ref()
+            .expect("edit form opened for the shown bead");
+        assert_eq!(
+            form.edit_id.as_deref(),
+            Some("open-1"),
+            "form edits the shown bead"
+        );
+        assert!(app.detail_modal, "modal stays open under the form");
+        // Esc returns to the modal.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.create_form.is_none(), "Esc closes the edit form");
+        assert!(app.detail_modal, "Esc returns to the still-open modal");
     }
 }

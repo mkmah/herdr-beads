@@ -613,7 +613,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
         f,
         rect,
         content.lines.clone(),
-        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · f focus link · ⏎ jump · click a link ",
+        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · f focus link · ⏎ jump · c/x/p/s/n/m/e act on bead · click a link ",
         Style::default().fg(theme::MAUVE),
         &mut app.detail_modal_scroll,
     );
