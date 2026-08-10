@@ -7,7 +7,7 @@
 //! only when content overflows.
 
 use crate::app::App;
-use crate::bd::types::Bead;
+use crate::bd::types::{Bead, Dependency};
 use crate::model::{status_glyph, status_label};
 use crate::ui::theme;
 use crate::ui::widgets::centered_rect;
@@ -19,8 +19,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// A section title (Description/Notes/Dependencies): bold blue so it reads as a
-/// UI chrome label, distinct from markdown headings rendered in yellow.
+/// A section title (Description/Notes/Parent ↑/Blocked by ←/Blocks →): bold
+/// blue so it reads as a UI chrome label, distinct from markdown headings
+/// rendered in yellow.
 fn section_title(title: String) -> Line<'static> {
     Line::from(Span::styled(
         title,
@@ -28,6 +29,62 @@ fn section_title(title: String) -> Line<'static> {
             .fg(theme::BLUE)
             .add_modifier(Modifier::BOLD),
     ))
+}
+
+/// The parent-child edge, if this bead has one. Carries the parent's id
+/// (`other_id`); the title is present only when `bd show` expanded the edge.
+fn parent_edge(b: &Bead) -> Option<&Dependency> {
+    b.dependencies
+        .iter()
+        .find(|d| d.kind() == Some("parent-child"))
+}
+
+/// The beads that block this one: its own `dependencies[]` whose edge kind is
+/// `blocks` / `depends-on` / `hard`. The parent-child edge and kindless edges
+/// are excluded. (Strict over `Bead::blocking_deps`: the Detail shows precise
+/// edge kinds, whereas the board's blocker check stays lenient for legacy
+/// data.)
+fn blocker_deps(b: &Bead) -> impl Iterator<Item = &Dependency> {
+    b.dependencies
+        .iter()
+        .filter(|d| matches!(d.kind(), Some("blocks") | Some("depends-on") | Some("hard")))
+}
+
+/// The beads this one blocks: `dependents[]` whose edge kind is `blocks`.
+fn blocking_dependents(b: &Bead) -> impl Iterator<Item = &Dependency> {
+    b.dependents.iter().filter(|d| d.kind() == Some("blocks"))
+}
+
+/// A linked-bead row in a relationship section: the id, plus `- title` when
+/// the edge carried one. Each linked bead is its own line so it can be targeted
+/// for selection (see Interactive ticket herdr-beads-eeo.7).
+fn linked_bead_row(id: &str, title: Option<&str>) -> Line<'static> {
+    let label = match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{id} - {t}"),
+        None => id.to_string(),
+    };
+    Line::from(Span::styled(
+        format!("  {label}"),
+        Style::default().fg(theme::SUBTEXT),
+    ))
+}
+
+/// Push a relationship section (title + one row per linked bead + blank line).
+/// Edges without a resolvable `other_id` are dropped, and a section with no
+/// rows is omitted entirely — so an absent relation renders nothing.
+fn push_section(lines: &mut Vec<Line<'static>>, title: &str, deps: &[&Dependency]) {
+    let rows: Vec<(&str, Option<&str>)> = deps
+        .iter()
+        .filter_map(|d| d.other_id().map(|id| (id, d.title.as_deref())))
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    lines.push(section_title(title.to_string()));
+    for (id, t) in &rows {
+        lines.push(linked_bead_row(id, *t));
+    }
+    lines.push(Line::raw(""));
 }
 
 /// Three-letter weekday abbreviation for a chrono `Weekday`.
@@ -203,26 +260,12 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
             lines.push(Line::raw(""));
         }
     }
-    if !b.dependencies.is_empty() {
-        lines.push(section_title(format!(
-            "Dependencies ({})",
-            b.dependencies.len()
-        )));
-        for d in &b.dependencies {
-            lines.push(Line::from(Span::styled(
-                format!("  • {}", d.label()),
-                Style::default().fg(theme::SUBTEXT),
-            )));
-        }
-        lines.push(Line::raw(""));
-    }
-    lines.push(Line::from(Span::styled(
-        format!(
-            "deps {} · dependents {} · comments {}",
-            b.dependency_count, b.dependent_count, b.comment_count
-        ),
-        Style::default().fg(theme::OVERLAY0),
-    )));
+    let parent = parent_edge(b).into_iter().collect::<Vec<_>>();
+    let blocked: Vec<&Dependency> = blocker_deps(b).collect();
+    let blocks: Vec<&Dependency> = blocking_dependents(b).collect();
+    push_section(&mut lines, "Parent ↑", &parent);
+    push_section(&mut lines, "Blocked by ←", &blocked);
+    push_section(&mut lines, "Blocks →", &blocks);
     lines
 }
 
@@ -414,7 +457,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bd::types::Bead;
+    use crate::bd::types::{Bead, Dependency};
 
     /// Flatten every line's spans into one string (newline per line), mirroring
     /// how Paragraph would lay them out.
@@ -643,6 +686,154 @@ mod tests {
         assert!(
             flattened.get(title + 1).is_some_and(|l| l.is_empty()),
             "blank line after section title missing: {flattened:?}"
+        );
+    }
+
+    // ---- relationship sections: Parent ↑ / Blocked by ← / Blocks → ---------
+
+    /// A show-form dependency edge: an expanded issue with `dependency_type`.
+    fn dep_show(id: &str, title: &str, kind: &str) -> Dependency {
+        Dependency {
+            id: Some(id.into()),
+            title: Some(title.into()),
+            edge_kind: Some(kind.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A list-form dependency edge: `issue_id`/`depends_on_id` with `type`.
+    fn dep_edge(other: &str, kind: &str) -> Dependency {
+        Dependency {
+            depends_on_id: Some(other.into()),
+            dep_type: Some(kind.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn relationship_sections_render_in_order_parent_blocked_by_blocks() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("parent-1", "parent-child"));
+        b.dependencies.push(dep_show("blk-1", "Blocker", "blocks"));
+        b.dependents
+            .push(dep_show("dep-1", "Depends on me", "blocks"));
+        let s = flat(&build_lines(&b));
+        let parent = s.find("Parent ↑").expect("Parent section");
+        let blocked = s.find("Blocked by ←").expect("Blocked by section");
+        let blocks = s.find("Blocks →").expect("Blocks section");
+        assert!(parent < blocked, "Parent must precede Blocked by: {s}");
+        assert!(blocked < blocks, "Blocked by must precede Blocks: {s}");
+    }
+
+    #[test]
+    fn absent_relations_omit_their_sections() {
+        let s = flat(&build_lines(&bead("body", None)));
+        assert!(
+            !s.contains("Parent ↑"),
+            "no parent → no Parent section: {s}"
+        );
+        assert!(
+            !s.contains("Blocked by ←"),
+            "no blockers → no Blocked by section: {s}"
+        );
+        assert!(
+            !s.contains("Blocks →"),
+            "no dependents → no Blocks section: {s}"
+        );
+    }
+
+    #[test]
+    fn a_parent_only_bead_shows_only_the_parent_section() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("parent-1", "parent-child"));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Parent ↑"), "Parent section expected: {s}");
+        assert!(!s.contains("Blocked by ←"), "no blockers expected: {s}");
+        assert!(!s.contains("Blocks →"), "no dependents expected: {s}");
+    }
+
+    #[test]
+    fn the_top_level_dependent_count_line_is_removed() {
+        let mut b = bead("body", None);
+        b.dependency_count = 3;
+        b.dependent_count = 2;
+        b.comment_count = 1;
+        let s = flat(&build_lines(&b));
+        assert!(!s.contains("deps 3"), "deps count line must be gone: {s}");
+        assert!(
+            !s.contains("dependents 2"),
+            "dependents count line must be gone: {s}"
+        );
+        assert!(
+            !s.contains("deps 3 · dependents 2 · comments 1"),
+            "summary line must be gone: {s}"
+        );
+    }
+
+    #[test]
+    fn blocked_by_reads_both_type_and_dependency_type_spellings() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("blk-list", "blocks"));
+        b.dependencies
+            .push(dep_show("blk-show", "Show Blocker", "blocks"));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("blk-list"), "list-spelling blocker missing: {s}");
+        assert!(s.contains("blk-show"), "show-spelling blocker missing: {s}");
+        assert!(s.contains("Blocked by ←"), "Blocked by header missing: {s}");
+    }
+
+    #[test]
+    fn parent_edge_is_not_listed_as_a_blocker() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("parent-1", "parent-child"));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Parent ↑"), "Parent section expected: {s}");
+        assert!(
+            !s.contains("Blocked by ←"),
+            "parent-child edge must not appear as a blocker: {s}"
+        );
+    }
+
+    #[test]
+    fn blocks_section_lists_only_blocking_dependents() {
+        let mut b = bead("body", None);
+        b.dependents
+            .push(dep_show("dep-blocks", "Blocks me", "blocks"));
+        b.dependents
+            .push(dep_show("dep-related", "Related", "depends-on"));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("dep-blocks"), "blocks dependent missing: {s}");
+        assert!(
+            !s.contains("dep-related"),
+            "non-blocks dependent must not appear in Blocks: {s}"
+        );
+    }
+
+    #[test]
+    fn linked_beads_render_as_rows_with_id_and_title() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_show("blk-1", "Blocker", "blocks"));
+        b.dependents.push(dep_show("dep-1", "Downstream", "blocks"));
+        let s = flat(&build_lines(&b));
+        assert!(
+            s.contains("blk-1 - Blocker"),
+            "blocked-by row should show id - title: {s}"
+        );
+        assert!(
+            s.contains("dep-1 - Downstream"),
+            "blocks row should show id - title: {s}"
+        );
+    }
+
+    #[test]
+    fn linked_bead_without_title_renders_just_its_id() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("parent-only", "parent-child"));
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("parent-only"), "parent id should show: {s}");
+        assert!(
+            !s.contains("parent-only - "),
+            "no title → no dangling dash: {s}"
         );
     }
 }
