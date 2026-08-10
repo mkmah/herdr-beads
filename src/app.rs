@@ -44,6 +44,13 @@ pub struct Hits {
     pub modal_rect: Option<Rect>,
     /// The Detail modal's inner content height; the page-step for PgUp/PgDn.
     pub modal_height: u16,
+    /// The `[copy]` chip beside the id in the Detail modal; clicking it copies
+    /// the shown bead's id via the existing clipboard shim.
+    pub detail_copy: Option<Rect>,
+    /// Each linked-bead row (Parent ↑ / Blocked by ← / Blocks →) rendered in
+    /// the Detail modal, with the bead id it jumps to. Recorded during render
+    /// so Enter/click can target them (see app::jump_to_link).
+    pub detail_links: Vec<(String, Rect)>,
 }
 
 impl Hits {
@@ -57,6 +64,8 @@ impl Hits {
         self.detail_rect = None;
         self.modal_rect = None;
         self.modal_height = 0;
+        self.detail_copy = None;
+        self.detail_links.clear();
     }
 }
 
@@ -952,6 +961,27 @@ impl App {
         self.detail_modal_scroll = usize::MAX;
     }
 
+    // -------------------------------------------------------- detail interact
+
+    /// Copy the shown bead's id to the clipboard (the `[copy]` chip and `y`),
+    /// reusing the existing `pbcopy` / OSC-52 shim.
+    pub fn copy_detail_id(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        match launcher::copy_command(&id) {
+            Ok(()) => self.status_msg = "id copied".into(),
+            Err(e) => self.status_msg = format!("copy error: {e}"),
+        }
+    }
+
+    /// Click a linked bead: move the board selection onto it. The Detail modal
+    /// is left open (it is never closed by `select`), and `select` drives
+    /// `refresh_detail`, so the next draw reopens the Detail on this bead.
+    pub fn jump_to_link(&mut self, id: String) {
+        self.select(id);
+    }
+
     /// Route a mouse-wheel event: scroll the modal while it is open, the
     /// hovered Detail dock when the dock is split beside (or floated over) the
     /// board, and otherwise the board selection.
@@ -1604,5 +1634,142 @@ mod tests {
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(app.hits.modal_rect.is_some(), "modal rect still recorded");
         assert!(app.detail_modal, "modal still open across the draw");
+    }
+
+    // ---- Detail modal: copy id + click a linked Bead to jump ----------------
+
+    use crate::bd::types::Dependency;
+
+    /// A bead with a parent, a blocker, and a dependent so the Detail shows all
+    /// three relationship sections with jump targets.
+    fn linked_bead() -> Bead {
+        let mut b = bead("cur-1", "open");
+        b.title = "Current".into();
+        b.dependencies.push(Dependency {
+            depends_on_id: Some("parent-1".into()),
+            dep_type: Some("parent-child".into()),
+            ..Default::default()
+        });
+        b.dependencies.push(Dependency {
+            id: Some("blk-1".into()),
+            title: Some("Blocker".into()),
+            edge_kind: Some("blocks".into()),
+            ..Default::default()
+        });
+        b.dependents.push(Dependency {
+            id: Some("dep-1".into()),
+            title: Some("Downstream".into()),
+            edge_kind: Some("blocks".into()),
+            ..Default::default()
+        });
+        b
+    }
+
+    /// An app with `cur-1` selected and cached (its Detail modal open), plus the
+    /// linked beads present on the board and pre-cached so jumps don't shell.
+    fn linked_detail_app() -> App {
+        let cur = linked_bead();
+        let parent = bead("parent-1", "open");
+        let blk = bead("blk-1", "open");
+        let dep = bead("dep-1", "open");
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![cur.clone(), parent.clone(), blk.clone(), dep.clone()];
+        for b in [&cur, &parent, &blk, &dep] {
+            app.detail_cache.insert(b.id.clone(), b.clone());
+        }
+        app.selected = Some("cur-1".into());
+        app.open_detail();
+        app
+    }
+
+    fn draw(app: &mut App, w: u16, h: u16) {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::render(f, app)).unwrap();
+    }
+
+    #[test]
+    fn detail_modal_renders_a_copy_chip_and_records_its_hit_rect() {
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        assert!(
+            app.hits.detail_copy.is_some(),
+            "the [copy] chip must record a hit rect"
+        );
+    }
+
+    #[test]
+    fn y_key_copies_the_shown_bead_id() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        handle_key(&mut app, key(KeyCode::Char('y')));
+        assert_eq!(app.status_msg, "id copied", "y should copy the shown id");
+        assert!(app.detail_modal, "copy must not close the modal");
+    }
+
+    #[test]
+    fn linked_bead_rows_record_hit_rects_in_the_modal() {
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        let ids: Vec<&str> = app
+            .hits
+            .detail_links
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["parent-1", "blk-1", "dep-1"],
+            "every linked-bead row must record a hit rect, in order: {:?}",
+            ids
+        );
+        assert!(
+            app.hits.detail_links.iter().all(|(_, r)| r.height >= 1),
+            "every link rect must cover at least one row"
+        );
+    }
+
+    #[test]
+    fn clicking_a_linked_bead_row_jumps_and_keeps_the_modal_open() {
+        use crate::keys::handle_mouse;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        // Target the Blocked-by row (the second link).
+        let (_id, rect) = app.hits.detail_links[1].clone();
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 2,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("blk-1"),
+            "board follows the jump"
+        );
+        assert!(app.detail_modal, "the modal stays open across the jump");
+        assert_eq!(
+            app.detail_bead().as_ref().map(|b| b.id.clone()),
+            Some("blk-1".into()),
+            "Detail reopens on the jumped-to bead"
+        );
+    }
+
+    #[test]
+    fn enter_is_inert_inside_the_modal_so_it_cannot_jump() {
+        use crate::keys::handle_key;
+        let mut app = linked_detail_app();
+        draw(&mut app, 80, 24);
+        let before = app.selected.clone();
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.selected, before,
+            "Enter must stay inert in the modal (parent US18) until a keyboard-jump key is chosen"
+        );
+        assert!(app.detail_modal, "modal stays open");
     }
 }

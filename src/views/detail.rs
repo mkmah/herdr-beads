@@ -19,6 +19,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+/// The copy-id affordance appended to the id line of the Detail modal, and the
+/// gap separating it from the id. Shared by `build_content` (renders the chip)
+/// and `record_modal_hits` (places its click hit-rect) so the two cannot drift.
+const COPY_CHIP: &str = "[copy]";
+const COPY_CHIP_GAP: &str = "   ";
+
 /// A section title (Description/Notes/Parent ↑/Blocked by ←/Blocks →): bold
 /// blue so it reads as a UI chrome label, distinct from markdown headings
 /// rendered in yellow.
@@ -71,8 +77,15 @@ fn linked_bead_row(id: &str, title: Option<&str>) -> Line<'static> {
 
 /// Push a relationship section (title + one row per linked bead + blank line).
 /// Edges without a resolvable `other_id` are dropped, and a section with no
-/// rows is omitted entirely — so an absent relation renders nothing.
-fn push_section(lines: &mut Vec<Line<'static>>, title: &str, deps: &[&Dependency]) {
+/// rows is omitted entirely — so an absent relation renders nothing. Each
+/// pushed linked-bead row is also reported in `links` as `(line_index, id)` so
+/// the modal can map it to a screen rect for jump targeting (eeo.7).
+fn push_section(
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<(usize, String)>,
+    title: &str,
+    deps: &[&Dependency],
+) {
     let rows: Vec<(&str, Option<&str>)> = deps
         .iter()
         .filter_map(|d| d.other_id().map(|id| (id, d.title.as_deref())))
@@ -82,7 +95,9 @@ fn push_section(lines: &mut Vec<Line<'static>>, title: &str, deps: &[&Dependency
     }
     lines.push(section_title(title.to_string()));
     for (id, t) in &rows {
+        let idx = lines.len();
         lines.push(linked_bead_row(id, *t));
+        links.push((idx, id.to_string()));
     }
     lines.push(Line::raw(""));
 }
@@ -217,12 +232,38 @@ fn close_line(b: &Bead) -> Option<(String, Color)> {
     }
 }
 
-pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
+/// The full content model for a Detail view: the ordered rendered lines plus
+/// the linked-bead rows that are jump targets, and the bead's id (used to place
+/// the `[copy]` chip). Both the passive surfaces (dock/float) and the
+/// interactive modal consume it, so the two surfaces cannot drift.
+pub(crate) struct DetailContent {
+    pub lines: Vec<Line<'static>>,
+    /// `(line_index, bead_id)` for each linked-bead row, in render order.
+    pub links: Vec<(usize, String)>,
+    pub id: String,
+}
+
+/// Build the ordered content model for a bead. When `chip` is true a `[copy]`
+/// affordance is appended to the id line — only the modal asks for it (the
+/// dock/float are passive and never show the chip).
+fn build_content(b: &Bead, chip: bool) -> DetailContent {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(Span::styled(
+    let mut links: Vec<(usize, String)> = Vec::new();
+
+    let mut id_spans: Vec<Span<'static>> = vec![Span::styled(
         b.id.clone(),
         Style::default().fg(theme::OVERLAY1),
-    )));
+    )];
+    if chip {
+        id_spans.push(Span::raw(COPY_CHIP_GAP));
+        id_spans.push(Span::styled(
+            COPY_CHIP,
+            Style::default()
+                .fg(theme::MAUVE)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::from(id_spans));
     lines.push(Line::from(Span::styled(
         b.title.clone(),
         Style::default()
@@ -298,11 +339,19 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     let parent = parent_edge(b).into_iter().collect::<Vec<_>>();
     let blocked: Vec<&Dependency> = blocker_deps(b).collect();
     let blocks: Vec<&Dependency> = blocking_dependents(b).collect();
-    push_section(&mut lines, "Parent ↑", &parent);
-    push_section(&mut lines, "Blocked by ←", &blocked);
-    push_section(&mut lines, "Blocks →", &blocks);
+    push_section(&mut lines, &mut links, "Parent ↑", &parent);
+    push_section(&mut lines, &mut links, "Blocked by ←", &blocked);
+    push_section(&mut lines, &mut links, "Blocks →", &blocks);
     push_comments(&mut lines, &b.comments);
-    lines
+    DetailContent {
+        lines,
+        links,
+        id: b.id.clone(),
+    }
+}
+
+pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
+    build_content(b, false).lines
 }
 
 /// Render the comment thread: each comment shows its author plus a relative-
@@ -361,7 +410,8 @@ fn lines_for(app: &App) -> Vec<Line<'static>> {
 /// Render a bordered, wrap-scrolling panel of `lines`. Clamps `offset` to the
 /// content height (resetting rows past the end), applies it via `Paragraph`
 /// scroll, and draws a thin right-edge scrollbar only when content overflows.
-/// Returns the inner content height (the page-step for PgUp/PgDn).
+/// Returns the inner content rect (its height is the page-step for PgUp/PgDn,
+/// and its origin/width let the modal map linked-bead rows to screen rects).
 fn render_scroll_para(
     f: &mut Frame,
     area: Rect,
@@ -369,7 +419,7 @@ fn render_scroll_para(
     title: &str,
     border: Style,
     offset: &mut usize,
-) -> u16 {
+) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -412,7 +462,7 @@ fn render_scroll_para(
             }
         }
     }
-    inner.height
+    inner
 }
 
 /// Count the wrapped rows `Paragraph` will render for `lines` at `width`,
@@ -521,16 +571,88 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
     app.hits.modal_rect = Some(rect);
     // Mask the board behind the modal so scroll text doesn't mix with it.
     f.render_widget(Clear, rect);
-    let lines = lines_for(app);
-    let height = render_scroll_para(
+    let content = match app.detail_bead() {
+        Some(b) => build_content(&b, true),
+        None => DetailContent {
+            lines: vec![Line::from(Span::styled(
+                "no selection",
+                Style::default().fg(theme::OVERLAY0),
+            ))],
+            links: Vec::new(),
+            id: String::new(),
+        },
+    };
+    let inner = render_scroll_para(
         f,
         rect,
-        lines,
-        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll ",
+        content.lines.clone(),
+        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · click a link to jump ",
         Style::default().fg(theme::MAUVE),
         &mut app.detail_modal_scroll,
     );
-    app.hits.modal_height = height;
+    app.hits.modal_height = inner.height;
+    record_modal_hits(&mut app.hits, inner, app.detail_modal_scroll, &content);
+}
+
+/// Map each linked-bead row in `content` to its on-screen rect inside `inner`,
+/// accounting for word-wrap and the scroll offset, and record it on `hits` for
+/// click hit-testing. Also record the `[copy]` chip rect, but only while the id
+/// line is on screen (scroll offset 0); once scrolled past, the chip is gone.
+fn record_modal_hits(
+    hits: &mut crate::app::Hits,
+    inner: Rect,
+    off: usize,
+    content: &DetailContent,
+) {
+    hits.detail_links.clear();
+    hits.detail_copy = None;
+    let width = inner.width as usize;
+    if width < 1 || inner.height < 1 {
+        return;
+    }
+    // Cumulative wrapped-row offset of each logical line (its top screen row
+    // before the scroll offset is applied).
+    let mut cum = 0usize;
+    let mut top: Vec<usize> = Vec::with_capacity(content.lines.len());
+    for line in &content.lines {
+        top.push(cum);
+        cum += wrapped_row_count(std::slice::from_ref(line), width);
+    }
+    let height = inner.height as isize;
+    for (idx, id) in &content.links {
+        let start = top.get(*idx).copied().unwrap_or(usize::MAX);
+        let rows = content
+            .lines
+            .get(*idx)
+            .map(|l| wrapped_row_count(std::slice::from_ref(l), width))
+            .unwrap_or(1)
+            .max(1);
+        let screen_row = start as isize - off as isize;
+        if screen_row < 0 || screen_row >= height {
+            continue;
+        }
+        let visible_rows = (rows as isize).min(height - screen_row).max(1) as u16;
+        hits.detail_links.push((
+            id.clone(),
+            Rect::new(
+                inner.x,
+                inner.y + screen_row as u16,
+                inner.width,
+                visible_rows,
+            ),
+        ));
+    }
+    // The `[copy]` chip sits on the id line (line 0), after the id text and a
+    // three-space gap. It is only clickable while that line is visible.
+    if off == 0 && !content.id.is_empty() {
+        let id_w = content.id.chars().count() as u16;
+        let chip_w = COPY_CHIP.chars().count() as u16;
+        let gap = COPY_CHIP_GAP.chars().count() as u16;
+        let cx = inner.x.saturating_add(id_w).saturating_add(gap);
+        if cx.saturating_add(chip_w) <= inner.x.saturating_add(inner.width) {
+            hits.detail_copy = Some(Rect::new(cx, inner.y, chip_w, 1));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -913,6 +1035,79 @@ mod tests {
         assert!(
             !s.contains("parent-only - "),
             "no title → no dangling dash: {s}"
+        );
+    }
+
+    // ---- link metadata: which rendered rows are jump targets ---------------
+
+    #[test]
+    fn build_content_reports_each_linked_row_with_its_line_index_and_id() {
+        let mut b = bead("body", None);
+        b.dependencies.push(dep_edge("parent-1", "parent-child"));
+        b.dependencies.push(dep_show("blk-1", "Blocker", "blocks"));
+        b.dependents.push(dep_show("dep-1", "Downstream", "blocks"));
+        let content = build_content(&b, false);
+        let ids: Vec<&str> = content.links.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["parent-1", "blk-1", "dep-1"],
+            "links must be reported in render order (parent, blocked-by, blocks): {:?}",
+            ids
+        );
+        // Each reported line index must actually be a row whose text carries
+        // that id, so render can map it to a screen rect without drifting.
+        for (idx, id) in &content.links {
+            let row = content
+                .lines
+                .get(*idx)
+                .unwrap_or_else(|| panic!("link line index {idx} out of range"));
+            let row_text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                row_text.contains(id.as_str()),
+                "link row at {idx} should contain id {id}, got {row_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_content_with_chip_appends_a_copy_chip_to_the_id_line() {
+        let content = build_content(&bead("body", None), true);
+        let id_line: String = content.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            id_line.contains("[copy]"),
+            "modal id line should carry the [copy] chip: {id_line:?}"
+        );
+        assert!(
+            id_line.starts_with("b-1"),
+            "id must still lead the line: {id_line:?}"
+        );
+    }
+
+    #[test]
+    fn build_content_without_chip_has_no_copy_chip() {
+        let content = build_content(&bead("body", None), false);
+        let id_line: String = content.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            !id_line.contains("[copy]"),
+            "passive surfaces must not show the chip: {id_line:?}"
+        );
+    }
+
+    #[test]
+    fn build_content_reports_no_links_when_there_are_no_relations() {
+        let content = build_content(&bead("body", None), true);
+        assert!(
+            content.links.is_empty(),
+            "no relations -> no link targets: {:?}",
+            content.links
         );
     }
 

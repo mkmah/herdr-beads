@@ -60,7 +60,21 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => {
             if app.detail_modal {
                 // The Detail modal owns the screen: clicks on the board behind
-                // it are swallowed, mirroring the inert board keys.
+                // it are swallowed, but its own interactive bits respond — the
+                // [copy] chip and the linked-bead rows (Parent / Blocked by /
+                // Blocks).
+                if let Some(r) = app.hits.detail_copy {
+                    if hit(&r, ev.column, ev.row) {
+                        app.copy_detail_id();
+                        return;
+                    }
+                }
+                for (id, r) in app.hits.detail_links.clone() {
+                    if hit(&r, ev.column, ev.row) {
+                        app.jump_to_link(id);
+                        return;
+                    }
+                }
                 return;
             }
             if app.launch_picker.is_some() {
@@ -197,8 +211,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     }
 
     // 1d) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
-    // Home/End scroll it, Esc closes it, q quits. Every board-scoped key
-    // (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...) falls through inert.
+    // Home/End scroll it, Esc closes it, q quits, and y/[copy] copy the id.
+    // Every board-scoped key (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...)
+    // falls through inert so the board never moves behind the modal. Clicking a
+    // linked-bead row still jumps (handled in `handle_mouse`).
     if app.detail_modal {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
@@ -209,6 +225,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::PageUp => app.scroll_modal_pg(-1),
             KeyCode::Home => app.scroll_modal_top(),
             KeyCode::End => app.scroll_modal_end(),
+            KeyCode::Char('y') => app.copy_detail_id(),
             _ => {}
         }
         return;
