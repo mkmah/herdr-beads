@@ -11,6 +11,7 @@ use crate::bd::types::Bead;
 use crate::model::{status_glyph, status_label};
 use crate::ui::theme;
 use crate::ui::widgets::centered_rect;
+use chrono::{DateTime, Datelike, Local, Timelike};
 use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -29,6 +30,101 @@ fn section_title(title: String) -> Line<'static> {
     ))
 }
 
+/// Three-letter weekday abbreviation for a chrono `Weekday`.
+fn weekday_short(w: chrono::Weekday) -> &'static str {
+    use chrono::Weekday::*;
+    match w {
+        Mon => "Mon",
+        Tue => "Tue",
+        Wed => "Wed",
+        Thu => "Thu",
+        Fri => "Fri",
+        Sat => "Sat",
+        Sun => "Sun",
+    }
+}
+
+/// Three-letter month abbreviation for a 1-based month number.
+fn month_short(m: u32) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Convert a 24-hour (0-23) hour into the 12-hour value and the AM/PM label.
+fn to_12h(hour: u32) -> (u32, &'static str) {
+    let ampm = if hour < 12 { "AM" } else { "PM" };
+    let h12 = match hour {
+        0 => 12,
+        h if h > 12 => h - 12,
+        h => h,
+    };
+    (h12, ampm)
+}
+
+/// Format a local datetime as `Fri Aug 8 · 3:04 PM`. The year is appended
+/// only when it differs from the current local year.
+fn format_local(dt: &DateTime<Local>, now_year: i32) -> String {
+    let wd = weekday_short(dt.weekday());
+    let mon = month_short(dt.month());
+    let day = dt.day();
+    let (h12, ampm) = to_12h(dt.hour());
+    let base = format!(
+        "{} {} {} · {}:{:02} {}",
+        wd,
+        mon,
+        day,
+        h12,
+        dt.minute(),
+        ampm
+    );
+    if dt.year() == now_year {
+        base
+    } else {
+        format!("{base} {}", dt.year())
+    }
+}
+
+/// Parse a UTC RFC3339 timestamp and render it in the user's local timezone,
+/// 12-hour AM/PM with weekday: `Fri Aug 8 · 3:04 PM` (year only when it
+/// differs from the current year). Returns `None` when the input is not
+/// parseable RFC3339.
+fn local_time(rfc3339: &str) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(rfc3339).ok()?;
+    let now_year = Local::now().year();
+    Some(format_local(&dt.with_timezone(&Local), now_year))
+}
+
+/// Render a closed bead's close reason, or a reopened bead's reopened state.
+/// Returns `None` when the bead is neither closed-with-reason nor reopened.
+/// A bead counts as reopened when it carries a `closed_at` timestamp but its
+/// status is no longer `closed` (bd clears `close_reason` on reopen).
+fn close_line(b: &Bead) -> Option<(String, Color)> {
+    if b.is_closed() {
+        let reason = b
+            .close_reason
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| "(no reason recorded)".into());
+        Some((format!("Closed: {reason}"), theme::GREEN))
+    } else if b.closed_at.is_some() {
+        Some(("Reopened".to_string(), theme::YELLOW))
+    } else {
+        None
+    }
+}
+
 pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
@@ -42,7 +138,7 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
+    let mut status_spans: Vec<Span<'static>> = vec![
         Span::styled(
             format!("{} {}", status_glyph(&b.status), status_label(&b.status)),
             Style::default().fg(theme::status_color(&b.status)),
@@ -59,11 +155,37 @@ pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
             format!("@{}", b.assignee()),
             Style::default().fg(theme::OVERLAY0),
         ),
-    ]));
-    if let (Some(c), Some(u)) = (&b.created_at, &b.updated_at) {
+    ];
+    if let Some(c) = b.created_by.as_deref().map(Bead::local_part) {
+        if !c.is_empty() {
+            status_spans.push(Span::raw("   "));
+            status_spans.push(Span::styled(
+                format!("by {c}"),
+                Style::default().fg(theme::OVERLAY0),
+            ));
+        }
+    }
+    lines.push(Line::from(status_spans));
+    let mut ts_parts: Vec<String> = Vec::new();
+    if let Some(c) = b.created_at.as_deref().and_then(local_time) {
+        ts_parts.push(format!("Created {c}"));
+    }
+    if let Some(u) = b.updated_at.as_deref().and_then(local_time) {
+        ts_parts.push(format!("Updated {u}"));
+    }
+    if let Some(cl) = b.closed_at.as_deref().and_then(local_time) {
+        ts_parts.push(format!("Closed {cl}"));
+    }
+    if !ts_parts.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("created {c} · updated {u}"),
+            ts_parts.join(" · "),
             Style::default().fg(theme::OVERLAY0),
+        )));
+    }
+    if let Some((text, color)) = close_line(b) {
+        lines.push(Line::from(Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
     }
     lines.push(Line::raw(""));
@@ -376,6 +498,97 @@ mod tests {
             code_span.style.bg,
             Some(theme::SURFACE1),
             "fenced code needs a tinted background"
+        );
+    }
+
+    #[test]
+    fn timestamps_render_in_local_12hr_time_not_raw_rfc3339() {
+        let mut b = bead("body", None);
+        b.created_at = Some("2026-06-15T12:00:00Z".into());
+        b.updated_at = Some("2026-06-15T13:30:00Z".into());
+        let s = flat(&build_lines(&b));
+        assert!(!s.contains("T12:00:00Z"), "raw created_at leaked: {s}");
+        assert!(!s.contains("T13:30:00Z"), "raw updated_at leaked: {s}");
+        assert!(s.contains("·"), "expected · separator in timestamps: {s}");
+        assert!(
+            s.contains("AM") || s.contains("PM"),
+            "expected AM/PM in timestamps: {s}"
+        );
+        let weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        assert!(
+            weekdays.iter().any(|w| s.contains(w)),
+            "expected a weekday abbreviation in timestamps: {s}"
+        );
+    }
+
+    #[test]
+    fn closed_bead_shows_its_close_reason() {
+        let mut b = bead("body", None);
+        b.status = "closed".into();
+        b.close_reason = Some("All criteria met.".into());
+        b.closed_at = Some("2026-06-16T09:00:00Z".into());
+        let s = flat(&build_lines(&b));
+        assert!(
+            s.contains("Closed: All criteria met."),
+            "expected close reason line: {s}"
+        );
+    }
+
+    #[test]
+    fn reopened_bead_shows_reopened_state() {
+        let mut b = bead("body", None);
+        b.status = "open".into();
+        b.closed_at = Some("2026-06-16T09:00:00Z".into());
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Reopened"), "expected Reopened state line: {s}");
+    }
+
+    #[test]
+    fn created_by_is_visible_in_the_header() {
+        let mut b = bead("body", None);
+        b.created_by = Some("creator@example.com".into());
+        let s = flat(&build_lines(&b));
+        assert!(
+            s.contains("creator"),
+            "expected created_by visible in header: {s}"
+        );
+        assert!(
+            !s.contains("creator@example.com"),
+            "email domain should be trimmed like assignee: {s}"
+        );
+    }
+
+    #[test]
+    fn closed_at_renders_in_local_time_when_present() {
+        let mut b = bead("body", None);
+        b.created_at = Some("2026-06-15T12:00:00Z".into());
+        b.updated_at = Some("2026-06-15T13:00:00Z".into());
+        b.closed_at = Some("2026-06-16T09:00:00Z".into());
+        let s = flat(&build_lines(&b));
+        assert!(s.contains("Closed"), "expected a Closed timestamp: {s}");
+        assert!(!s.contains("T09:00:00Z"), "raw closed_at leaked: {s}");
+        assert!(s.contains("·"), "expected · separator: {s}");
+    }
+
+    #[test]
+    fn year_shown_only_when_not_current_year() {
+        let now_year = chrono::Local::now().year();
+        let mut b_curr = bead("body", None);
+        b_curr.created_at = Some(format!("{now_year}-06-15T12:00:00Z"));
+        b_curr.updated_at = Some(format!("{now_year}-06-15T12:00:00Z"));
+        let s_curr = flat(&build_lines(&b_curr));
+        assert!(
+            !s_curr.contains(&now_year.to_string()),
+            "current year should be omitted: {s_curr}"
+        );
+
+        let mut b_old = bead("body", None);
+        b_old.created_at = Some("2020-06-15T12:00:00Z".into());
+        b_old.updated_at = Some("2020-06-15T12:00:00Z".into());
+        let s_old = flat(&build_lines(&b_old));
+        assert!(
+            s_old.contains("2020"),
+            "non-current year should be shown: {s_old}"
         );
     }
 

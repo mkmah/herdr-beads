@@ -167,6 +167,13 @@ fn default_labels() -> Vec<String> {
 }
 
 impl Bead {
+    /// Local-part of an email (`user@example.com` → `user`), or the string
+    /// as-is when it is not an email. Shared by `assignee()` and the Detail
+    /// header's `created_by` rendering.
+    pub fn local_part(s: &str) -> &str {
+        s.split('@').next().unwrap_or(s)
+    }
+
     /// Short assignee (local-part of the owner email, or the `assignee` field
     /// from `show`, or "-").
     pub fn assignee(&self) -> &str {
@@ -176,7 +183,7 @@ impl Bead {
             }
         }
         match &self.owner {
-            Some(o) if !o.is_empty() => o.split('@').next().unwrap_or(o),
+            Some(o) if !o.is_empty() => Self::local_part(o),
             _ => "-",
         }
     }
