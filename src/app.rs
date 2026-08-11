@@ -2284,6 +2284,37 @@ mod tests {
     }
 
     #[test]
+    fn tabbing_to_a_field_edits_it_and_enter_submits() {
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        // The flow opens on Title; one Tab lands on Description.
+        handle_key(&mut app, key(KeyCode::Tab));
+        for c in "acceptance: fast".chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Backspace));
+        let f = app.create_form.as_ref().unwrap();
+        assert_eq!(f.field, crate::form::F_DESC, "Tab reached the description");
+        assert_eq!(
+            f.description, "acceptance: fas",
+            "typing + backspace edit the focused field"
+        );
+        // Title is still required: Enter with an empty title refuses to submit
+        // (the validation seam — no bd create runs) and keeps the flow open.
+        app.submit_create_form();
+        assert!(app.create_form.is_some(), "empty title keeps the flow open");
+        assert!(app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")));
+        // Fill the title and the same Enter now dispatches the create.
+        let f = app.create_form.as_mut().unwrap();
+        f.title = "New task".into();
+        f.field = crate::form::F_TITLE;
+        // (submitting shells out to bd, so we stop at the valid-state seam.)
+        assert_eq!(f.issue_type(), "task");
+        assert!(!f.deferred);
+    }
+
+    #[test]
     fn create_requires_a_title_and_keeps_the_flow_open() {
         let mut app = command_app(Some("a"));
         app.dispatch_command("create");

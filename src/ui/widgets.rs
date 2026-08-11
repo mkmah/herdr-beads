@@ -301,9 +301,10 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
     };
     // A compact centered popup, not a full-screen overlay: the box hugs its
     // content (10 rows + borders) so the board stays visible around it while a
-    // bead is created or edited.
-    let box_w = 62u16.min(area.width.saturating_sub(2)).max(20);
-    let box_h = 12u16.min(area.height).max(3);
+    // bead is created or edited. Tall/wide enough that a multi-line description
+    // wraps inside the box instead of clipping at its border.
+    let box_w = 72u16.min(area.width.saturating_sub(2)).max(24);
+    let box_h = 16u16.min(area.height).max(3);
     let rect = Rect::new(
         area.x + area.width.saturating_sub(box_w) / 2,
         area.y + area.height.saturating_sub(box_h) / 2,
