@@ -80,7 +80,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
     if !maps.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "  Space / L: launch wayfinder · Enter: detail",
+            "  Space / L: launch · Enter: detail",
             Style::default().fg(theme::OVERLAY0),
         )]));
         ids.push(None);

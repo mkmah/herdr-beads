@@ -99,9 +99,11 @@ pub enum MenuAction {
 }
 
 /// The `c` action menu's items for the current selection. The static CRUD set
-/// is always present; the Launch item leads the menu only when the selected
-/// row is a launchable map (Launch wayfinder) or frontier child (Launch
-/// implement). Rendering, stepping, and running all read this one list, so the
+/// is always present; a single Launch item sits with the row-level actions and
+/// is offered only when the selected row is READY (open and unblocked). The
+/// launch template (wayfinder for a map, implement for anything else) is
+/// decided from the row's labels at launch time, so there is one Launch item,
+/// not two. Rendering, stepping, and running all read this one list, so the
 /// offered items and the item that runs can never drift apart.
 pub fn action_menu_items(app: &App) -> Vec<(String, MenuAction)> {
     let mut items: Vec<(String, MenuAction)> = Vec::new();
@@ -115,24 +117,15 @@ pub fn action_menu_items(app: &App) -> Vec<(String, MenuAction)> {
     ] {
         items.push((label.to_string(), action));
     }
-    // Launch sits with the row-level actions, offered only on a launchable
-    // map (Launch wayfinder) or frontier child (Launch implement) row. It is
-    // NOT first: the menu opens with the cursor on Claim (the default for
-    // every row), so c+Enter never fires an accidental handoff — Launch is
-    // offered, never sprung.
-    if let Some(map_row) = app
+    // Launch is offered on any ready row, but NOT first: the menu opens with
+    // the cursor on Claim (the default for every row), so c+Enter never fires
+    // an accidental handoff — Launch is offered, never sprung.
+    if app
         .selected
         .as_deref()
-        .and_then(|id| app.launch_kind_of(id))
+        .is_some_and(|id| app.is_launchable(id))
     {
-        items.push((
-            if map_row {
-                "Launch wayfinder".into()
-            } else {
-                "Launch implement".into()
-            },
-            MenuAction::Launch,
-        ));
+        items.push(("Launch".into(), MenuAction::Launch));
     }
     items.push(("Create".into(), MenuAction::Create));
     items.push(("Edit".into(), MenuAction::Edit));
@@ -174,10 +167,10 @@ pub enum Cmd {
     Create,
     /// `:edit` — open the edit flow prefilled from the selected bead.
     Edit,
-    /// `:wayfinder <id>` — open the launch picker on a MAP row (wayfinder).
-    Wayfinder(String),
-    /// `:implement <id>` — open the launch picker on a frontier CHILD row.
-    Implement(String),
+    /// `:launch [<id>]` — open the launch picker. The template is chosen from
+    /// the row's labels (a map → wayfinder, any other ready row → implement).
+    /// No `<id>` defaults to the selected bead, like `:edit`/`:claim`.
+    Launch(Option<String>),
 }
 
 /// Parse `0-4` into a priority, shared by the `:priority <n>` verb and the
@@ -219,22 +212,11 @@ pub fn parse_command(raw: &str) -> Result<Cmd, String> {
         "comment" => Ok(Cmd::Comment),
         "create" => Ok(Cmd::Create),
         "edit" => Ok(Cmd::Edit),
-        "wayfinder" => {
-            let id = args.split_whitespace().next().unwrap_or("");
-            if id.is_empty() {
-                Err("wayfinder needs a map id: :wayfinder <id>".into())
-            } else {
-                Ok(Cmd::Wayfinder(id.into()))
-            }
-        }
-        "implement" => {
-            let id = args.split_whitespace().next().unwrap_or("");
-            if id.is_empty() {
-                Err("implement needs a child id: :implement <id>".into())
-            } else {
-                Ok(Cmd::Implement(id.into()))
-            }
-        }
+        // `:launch` auto-picks the template from the row's labels and takes an
+        // optional id (defaults to the selection at dispatch time).
+        "launch" => Ok(Cmd::Launch(
+            args.split_whitespace().next().map(str::to_string),
+        )),
         other => Err(format!("unknown command: :{other}")),
     }
 }
@@ -1122,64 +1104,45 @@ impl App {
 
     // ---------------------------------------------------------- launch
 
-    /// The launch kind of a bead: `Some(true)` for a ready map row (wayfinder
-    /// template), `Some(false)` for a ready frontier child (implement
-    /// template), `None` for every other row. Built from the pure frontier
-    /// index so the launch doors (Space/L, the c menu, `:wayfinder`/
-    /// `:implement`) share ONE notion of "is this launchable?" — a folded
-    /// done/blocked row, an other-ready row, and a plain board task never
-    /// launch. The kind travels with the row, not the context it's viewed in.
-    fn launch_kind_of(&self, id: &str) -> Option<bool> {
-        frontier::frontier_rows(&self.beads)
-            .into_iter()
-            .find(|r| r.id == id)
-            .and_then(|r| match r.kind {
-                Kind::Map => Some(true),
-                Kind::Child => Some(false),
-                _ => None,
-            })
+    /// Is `id` a row you can hand off to an agent? A READY row — open and not
+    /// blocked — is launchable; a folded (closed or blocked) row is not. The
+    /// launch template (wayfinder vs implement) is decided separately, from
+    /// the row's labels, at launch time. Pure over the loaded beads.
+    fn is_launchable(&self, id: &str) -> bool {
+        self.beads
+            .iter()
+            .find(|b| b.id == id)
+            .is_some_and(|b| !frontier::is_folded(&self.beads, b))
     }
 
-    /// Open the launch picker for the selected row, pre-filled from the launch
-    /// config. The row's kind decides the command template: a map row launches
-    /// wayfinder, a frontier child launches implement. Only map/child rows
-    /// open the picker (and from any context — Maps, Frontier, or the Board);
-    /// every other row no-ops.
+    /// Open the launch picker on the SELECTED row (the Space/L key and the c
+    /// menu's Launch item). No-op with no selection; `launch_id` does the
+    /// real work and chooses the template.
     pub fn open_launch_picker(&mut self) {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        if let Some(map_row) = self.launch_kind_of(&id) {
-            self.launch_picker = Some(LaunchPicker::new(&self.config, &id, map_row));
-        }
+        self.launch_id(&id);
     }
 
-    /// Open the launch picker for an explicit id from the `:` doors —
-    /// `:wayfinder <id>` demands a map row, `:implement <id>` a frontier
-    /// child. A wrong-kind or non-launchable id lands as an error toast with
-    /// no side effect. The picker itself is the unchanged Frontier picker.
-    pub fn open_launch_picker_for(&mut self, id: &str, want_map: bool) {
-        match self.launch_kind_of(id) {
-            Some(map_row) if map_row == want_map => {
-                self.launch_picker = Some(LaunchPicker::new(&self.config, id, map_row));
-            }
-            Some(_) => {
-                self.show_error(format!(
-                    "{id} is the other launch kind — try :{verb} {id}",
-                    verb = if want_map { "implement" } else { "wayfinder" }
-                ));
-            }
-            None => {
-                let what = if want_map {
-                    "a map"
-                } else {
-                    "a frontier child"
-                };
-                self.show_error(format!(
-                    "{id} is not {what} — only map and frontier child rows launch"
-                ));
-            }
+    /// Open the launch picker for an explicit id — the single core behind
+    /// `:launch` (with an explicit id) and `open_launch_picker` (the
+    /// selection). The template is chosen from the row's labels: a map (epic
+    /// carrying `wayfinder:map`) launches `/wayfinder <id>`, any other ready
+    /// row launches `/implement <id>`. A folded (closed or blocked) or missing
+    /// id lands as an error toast with no side effect. The picker itself is
+    /// the unchanged Frontier picker.
+    pub fn launch_id(&mut self, id: &str) {
+        let Some(b) = self.beads.iter().find(|x| x.id == id) else {
+            self.show_error(format!("{id} not found"));
+            return;
+        };
+        if frontier::is_folded(&self.beads, b) {
+            self.show_error(format!("{id} is closed or blocked — not ready to launch"));
+            return;
         }
+        let map_row = frontier::is_map(b);
+        self.launch_picker = Some(LaunchPicker::new(&self.config, id, map_row));
     }
 
     /// Cancel the launch picker with no side effect (Esc).
@@ -1316,8 +1279,21 @@ impl App {
         match parse_command(line) {
             Err(err) => self.show_error(err),
             Ok(Cmd::Create) => self.open_create_form(),
-            Ok(Cmd::Wayfinder(id)) => self.open_launch_picker_for(&id, true),
-            Ok(Cmd::Implement(id)) => self.open_launch_picker_for(&id, false),
+            Ok(Cmd::Launch(id)) => {
+                // `:launch` defaults to the selected bead when no id is given
+                // (like `:edit`/`:claim`); an explicit id overrides it.
+                let id = match id {
+                    Some(id) => id,
+                    None => match self.selected.clone() {
+                        Some(id) => id,
+                        None => {
+                            self.show_error("no selected bead — :launch <id> or select a row");
+                            return;
+                        }
+                    },
+                };
+                self.launch_id(&id);
+            }
             Ok(verb) => {
                 let Some(id) = self.selected.clone() else {
                     self.show_error("no selected bead");
@@ -1331,9 +1307,7 @@ impl App {
                     Cmd::Status(status) => self.apply_status_input(&id, &status),
                     Cmd::Note => self.open_input(InputKind::Note(id)),
                     Cmd::Comment => self.open_input(InputKind::Comment(id)),
-                    Cmd::Create | Cmd::Wayfinder(_) | Cmd::Implement(_) => {
-                        unreachable!("handled above")
-                    }
+                    Cmd::Create | Cmd::Launch(_) => unreachable!("handled above"),
                 }
             }
         }
@@ -1818,43 +1792,62 @@ mod tests {
     }
 
     #[test]
-    fn launch_keys_noop_on_folded_other_and_plain_rows() {
-        // A closed row sits in the folded section: not ready work, Space must
-        // do nothing (no picker, no plan) even with show-done on.
+    fn launch_only_noops_on_folded_rows() {
+        // A closed row sits in the folded section: not ready work — it must
+        // not launch even with show-done on.
         let mut app = frontier_app();
         app.toggle_frontier_done();
         app.select("done-1".into());
         app.open_launch_picker();
         assert!(app.launch_picker.is_none(), "closed rows must not launch");
 
-        // An other-ready row is not a map or frontier child: no launch either.
+        // Other-ready and plain open tasks ARE launchable now (implement):
+        // ":implement = go work on this" covers any ready task, with or
+        // without a map parent.
         let mut app = frontier_app();
         app.select("other-1".into());
         app.open_launch_picker();
-        assert!(
-            app.launch_picker.is_none(),
-            "other-ready rows must not launch"
-        );
+        let p = app
+            .launch_picker
+            .as_ref()
+            .expect("other-ready rows launch as implement");
+        assert!(!p.map_row);
+        assert_eq!(p.command, "/implement other-1");
 
-        // A plain task with no map parent is not launchable in any context.
         let mut app = App::base(Mode::Popup, Scope::Repo);
         app.beads = vec![bead("plain", "open")];
         app.selected = Some("plain".into());
         app.open_launch_picker();
-        assert!(app.launch_picker.is_none());
+        let p = app
+            .launch_picker
+            .as_ref()
+            .expect("a plain open task launches as implement");
+        assert_eq!(p.command, "/implement plain");
+
+        // A blocked row is folded too — it must not launch.
+        let mut app = frontier_app();
+        app.beads.push(Bead {
+            id: "blk".into(),
+            title: "Blocked".into(),
+            status: "blocked".into(),
+            ..Default::default()
+        });
+        app.select("blk".into());
+        app.open_launch_picker();
+        assert!(app.launch_picker.is_none(), "blocked rows must not launch");
     }
 
     #[test]
-    fn launch_opens_on_a_map_or_child_row_in_any_context() {
-        // Launchability is a property of the ROW (map → wayfinder, frontier
-        // child → implement), not the context: the same map bead launches
-        // from the Maps context and from the Board.
+    fn launch_template_follows_the_row_kind_in_any_context() {
+        // A map (epic + wayfinder:map) launches wayfinder; any other ready row
+        // launches implement. The decision travels with the row, not the
+        // context it's viewed in.
         for (context, id, map_row, command) in [
             (Context::Frontier, "map-1", true, "/wayfinder map-1"),
             (Context::Maps, "map-1", true, "/wayfinder map-1"),
             (Context::Board, "map-1", true, "/wayfinder map-1"),
             (Context::Frontier, "m1", false, "/implement m1"),
-            (Context::Maps, "m1", false, "/implement m1"),
+            (Context::Frontier, "other-1", false, "/implement other-1"),
         ] {
             let mut app = frontier_app();
             app.set_context(context);
@@ -1871,70 +1864,92 @@ mod tests {
     }
 
     #[test]
-    fn wayfinder_verb_opens_the_picker_prefilled_for_a_map_row() {
+    fn launch_verb_opens_the_picker_with_the_right_template() {
+        // `:launch <id>` auto-picks the template: a map → wayfinder, a task →
+        // implement. One command, decided from the labels.
         let mut app = frontier_app();
-        app.dispatch_command("wayfinder map-1");
+        app.dispatch_command("launch map-1");
         let p = app.launch_picker.as_ref().unwrap();
         assert!(p.map_row);
         assert_eq!(p.command, "/wayfinder map-1");
         assert_eq!(p.id, "map-1");
         assert_eq!(p.agent(&app.config), "opencode");
         assert_eq!(p.surface_label(), "tab");
-    }
 
-    #[test]
-    fn implement_verb_opens_the_picker_prefilled_for_a_child_row() {
         let mut app = frontier_app();
-        app.dispatch_command("implement m1");
+        app.dispatch_command("launch m1");
         let p = app.launch_picker.as_ref().unwrap();
         assert!(!p.map_row);
         assert_eq!(p.command, "/implement m1");
-        assert_eq!(p.id, "m1");
+
+        // A standalone (other-ready) task launches as implement too.
+        let mut app = frontier_app();
+        app.dispatch_command("launch other-1");
+        let p = app.launch_picker.as_ref().unwrap();
+        assert_eq!(p.command, "/implement other-1");
     }
 
     #[test]
-    fn launch_verbs_carry_their_own_id_without_a_selection() {
+    fn launch_verb_defaults_to_the_selected_row() {
+        // `:launch` with no id launches the selected bead, like `:edit`.
+        let mut app = frontier_app();
+        app.select("m1".into());
+        app.dispatch_command("launch");
+        let p = app
+            .launch_picker
+            .as_ref()
+            .expect("defaults to the selection");
+        assert_eq!(p.id, "m1");
+        assert_eq!(p.command, "/implement m1");
+
+        // No id AND no selection → a hint, no picker.
         let mut app = frontier_app();
         app.selected = None;
-        app.dispatch_command("wayfinder map-1");
-        assert_eq!(
-            app.launch_picker.as_ref().map(|p| p.id.clone()),
-            Some("map-1".into()),
-            "the verb's own id launches without a selection"
+        app.dispatch_command("launch");
+        assert!(app.launch_picker.is_none());
+        assert!(
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("no selected bead")),
+            "got {:?}",
+            app.error_toast
         );
     }
 
     #[test]
-    fn launch_verbs_reject_the_wrong_row_kind() {
-        // A child given to :wayfinder is not a map: hint, don't open.
+    fn launch_verb_with_id_overrides_the_selection() {
         let mut app = frontier_app();
-        app.dispatch_command("wayfinder m1");
+        app.select("m1".into());
+        app.dispatch_command("launch map-1");
+        let p = app.launch_picker.as_ref().expect("explicit id wins");
+        assert_eq!(p.id, "map-1");
+        assert_eq!(p.command, "/wayfinder map-1");
+    }
+
+    #[test]
+    fn launch_rejects_folded_and_unknown_ids() {
+        // A closed row is not ready work.
+        let mut app = frontier_app();
+        app.dispatch_command("launch done-1");
         assert!(app.launch_picker.is_none());
         assert!(
             app.error_toast
                 .as_ref()
-                .is_some_and(|t| t.msg.contains(":implement")),
-            "child under :wayfinder hints at :implement, got {:?}",
+                .is_some_and(|t| t.msg.contains("closed or blocked")),
+            "got {:?}",
             app.error_toast
         );
-        // A map given to :implement is not a child: hint, don't open.
+        // An unknown id hints "not found".
         let mut app = frontier_app();
-        app.dispatch_command("implement map-1");
+        app.dispatch_command("launch nope");
         assert!(app.launch_picker.is_none());
         assert!(
             app.error_toast
                 .as_ref()
-                .is_some_and(|t| t.msg.contains(":wayfinder")),
-            "map under :implement hints at :wayfinder, got {:?}",
+                .is_some_and(|t| t.msg.contains("not found")),
+            "got {:?}",
             app.error_toast
         );
-        // A non-launchable row given either verb: no launch at all.
-        let mut app = frontier_app();
-        app.dispatch_command("wayfinder other-1");
-        assert!(app.launch_picker.is_none());
-        let mut app = frontier_app();
-        app.dispatch_command("implement other-1");
-        assert!(app.launch_picker.is_none());
     }
 
     #[test]
@@ -2202,51 +2217,57 @@ mod tests {
     }
 
     #[test]
-    fn menu_offers_launch_only_on_map_and_child_rows() {
+    fn menu_offers_one_launch_on_any_ready_row() {
         let labels = |app: &App| -> Vec<String> {
             crate::app::action_menu_items(app)
                 .into_iter()
                 .map(|(l, _)| l)
                 .collect()
         };
-        // A map row launches wayfinder.
-        let mut app = frontier_app();
-        app.select("map-1".into());
-        let l = labels(&app);
-        assert!(
-            l.contains(&"Launch wayfinder".into()),
-            "map rows launch wayfinder, got {l:?}"
-        );
-        assert!(!l.contains(&"Launch implement".into()));
-        // A frontier child launches implement.
-        let mut app = frontier_app();
-        app.select("m1".into());
-        let l = labels(&app);
-        assert!(
-            l.contains(&"Launch implement".into()),
-            "children launch implement, got {l:?}"
-        );
-        // An other-ready row and a plain task offer no launch at all.
-        let mut app = frontier_app();
-        app.select("other-1".into());
-        let l = labels(&app);
-        assert!(
-            !l.iter().any(|s| s.starts_with("Launch")),
-            "other rows offer no launch, got {l:?}"
-        );
+        // Every ready row — map, frontier child, other-ready, plain task —
+        // offers exactly ONE "Launch" item (the template is decided later).
+        for id in ["map-1", "m1", "other-1"] {
+            let mut app = frontier_app();
+            app.select(id.into());
+            let l = labels(&app);
+            assert_eq!(
+                l.iter().filter(|s| s.as_str() == "Launch").count(),
+                1,
+                "row {id} offers one Launch, got {l:?}"
+            );
+        }
         let mut app = App::base(Mode::Popup, Scope::Repo);
         app.beads = vec![bead("plain", "open")];
         app.selected = Some("plain".into());
         let l = labels(&app);
+        assert_eq!(
+            l.iter().filter(|s| s.as_str() == "Launch").count(),
+            1,
+            "a plain open task offers Launch, got {l:?}"
+        );
+        // A folded (closed) row offers no Launch.
+        let mut app = frontier_app();
+        app.toggle_frontier_done();
+        app.select("done-1".into());
+        let l = labels(&app);
         assert!(
-            !l.iter().any(|s| s.starts_with("Launch")),
-            "plain rows offer no launch, got {l:?}"
+            !l.iter().any(|s| s == "Launch"),
+            "closed rows offer no launch, got {l:?}"
+        );
+        // And no selection offers none.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.selected = None;
+        assert!(
+            !labels(&app).iter().any(|s| s == "Launch"),
+            "no selection -> no launch"
         );
     }
 
     #[test]
-    fn menu_launch_opens_the_picker_prefilled() {
+    fn menu_launch_opens_the_picker_with_the_right_template() {
         use crate::keys::handle_key;
+        // On a map row, the Launch item opens wayfinder.
         let mut app = frontier_app();
         app.select("map-1".into());
         app.open_action_menu();
@@ -2265,10 +2286,25 @@ mod tests {
             .expect("menu launch opens the picker");
         assert!(p.map_row);
         assert_eq!(p.command, "/wayfinder map-1");
+        // On a task row, the same Launch item opens implement.
+        let mut app = frontier_app();
+        app.select("other-1".into());
+        app.open_action_menu();
+        let launch_idx = crate::app::action_menu_items(&app)
+            .iter()
+            .position(|(_, a)| *a == MenuAction::Launch)
+            .unwrap();
+        for _ in 0..launch_idx {
+            handle_key(&mut app, key(KeyCode::Char('j')));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        let p = app.launch_picker.as_ref().unwrap();
+        assert!(!p.map_row);
+        assert_eq!(p.command, "/implement other-1");
     }
 
     #[test]
-    fn menu_launch_renders_on_a_map_row() {
+    fn menu_launch_renders_as_a_single_item() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut app = frontier_app();
         app.select("map-1".into());
@@ -2282,9 +2318,10 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
+        assert!(text.contains("Launch"), "menu shows the single Launch item");
         assert!(
-            text.contains("Launch wayfinder"),
-            "map menu shows the launch item"
+            !text.contains("Launch wayfinder") && !text.contains("Launch implement"),
+            "the template split is gone, got text with both"
         );
         assert!(text.contains("Claim"), "the regular actions stay");
     }
@@ -2399,17 +2436,14 @@ mod tests {
         assert_eq!(parse_command("  CREATE  "), Ok(Cmd::Create));
         assert_eq!(parse_command("edit"), Ok(Cmd::Edit));
         assert_eq!(parse_command("  Edit "), Ok(Cmd::Edit));
+        assert_eq!(parse_command("launch"), Ok(Cmd::Launch(None)));
         assert_eq!(
-            parse_command("wayfinder map-1"),
-            Ok(Cmd::Wayfinder("map-1".into()))
+            parse_command("launch map-1"),
+            Ok(Cmd::Launch(Some("map-1".into())))
         );
         assert_eq!(
-            parse_command("  WAYFINDER map-1 "),
-            Ok(Cmd::Wayfinder("map-1".into()))
-        );
-        assert_eq!(
-            parse_command("implement m1"),
-            Ok(Cmd::Implement("m1".into()))
+            parse_command("  LAUNCH map-1 "),
+            Ok(Cmd::Launch(Some("map-1".into())))
         );
     }
 
@@ -2431,12 +2465,6 @@ mod tests {
         assert!(parse_command("status")
             .unwrap_err()
             .contains("status needs a status"));
-        assert!(parse_command("wayfinder")
-            .unwrap_err()
-            .contains("wayfinder needs a map id"));
-        assert!(parse_command("implement")
-            .unwrap_err()
-            .contains("implement needs a child id"));
         assert!(parse_command("frobnicate")
             .unwrap_err()
             .contains("unknown command"));

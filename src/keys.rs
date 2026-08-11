@@ -76,7 +76,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("f / ⏎", "zoom: focus next linked bead / jump to it"),
         (
             "Space / L",
-            "frontier/maps: open the launch picker on a map or child row",
+            "frontier/maps: launch the selected row (map → wayfinder, else implement)",
         ),
         (
             "Enter · Ctrl+Enter",
@@ -85,7 +85,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("c", "centered action menu on the selected bead"),
         (
             ":",
-            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit · :wayfinder <id> · :implement <id>",
+            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit · :launch [<id>]",
         ),
         ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
@@ -652,6 +652,25 @@ mod tests {
             Some(false),
             "L launches a frontier child as implement"
         );
+        // Space on a standalone (other-ready) task launches it as implement.
+        let mut a = app();
+        a.beads = map_beads();
+        a.beads.push(Bead {
+            id: "solo".into(),
+            title: "Solo task".into(),
+            status: "open".into(),
+            issue_type: "task".into(),
+            ..Default::default()
+        });
+        a.context = Context::Frontier;
+        a.selected = Some("solo".into());
+        handle_key(&mut a, key(KeyCode::Char(' ')));
+        let p = a
+            .launch_picker
+            .as_ref()
+            .expect("Space launches a standalone task");
+        assert!(!p.map_row);
+        assert_eq!(p.command, "/implement solo");
         // Space in Board is inert (launch lives behind the c menu / : bar there).
         let mut a = app();
         a.beads = map_beads();
@@ -664,7 +683,7 @@ mod tests {
         assert!(
             crate::app::action_menu_items(&a)
                 .iter()
-                .any(|(l, _)| l == "Launch wayfinder"),
+                .any(|(l, _)| l == "Launch"),
             "the c menu offers launch on a Board map row"
         );
     }
@@ -719,8 +738,8 @@ mod tests {
         );
         let colon_line = help_lines().iter().find(|(k, _)| *k == ":").unwrap().1;
         assert!(
-            colon_line.contains(":wayfinder <id>") && colon_line.contains(":implement <id>"),
-            "help documents the launch verbs, got: {colon_line}"
+            colon_line.contains(":launch [<id>]"),
+            "help documents the launch verb, got: {colon_line}"
         );
     }
 

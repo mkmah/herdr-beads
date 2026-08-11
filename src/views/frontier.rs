@@ -201,7 +201,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     // "Blocked / Done" — the launch shortcuts never apply there).
     if visible.iter().any(|r| r.kind != Kind::Folded) {
         lines.push(Line::from(vec![Span::styled(
-            "  Space / L: launch a map or child · Enter: detail · h/l: fold a map",
+            "  Space / L: launch · Enter: detail · h/l: fold a map",
             Style::default().fg(theme::OVERLAY0),
         )]));
         ids.push(None);
