@@ -5,7 +5,7 @@ pub mod theme;
 pub mod widgets;
 
 use crate::app::App;
-use crate::model::{Context, DisplayMode};
+use crate::model::Surface;
 use crate::views;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::Frame;
@@ -81,16 +81,14 @@ pub fn render(f: &mut Frame, app: &mut App) {
 /// True when the Board is rendering as Kanban (the only surface where the
 /// detail pane collapses into the modal rather than splitting the layout).
 pub fn is_kanban(app: &App) -> bool {
-    app.context == Context::Board && app.display == DisplayMode::Kanban
+    app.surface() == Surface::BoardKanban
 }
 
 fn render_view(f: &mut Frame, area: Rect, app: &mut App) {
-    match app.context {
-        Context::Board => match app.display {
-            DisplayMode::List => views::list::render(f, area, app),
-            DisplayMode::Kanban => views::kanban::render(f, area, app),
-        },
-        Context::Frontier => views::frontier::render(f, area, app),
-        Context::Maps => views::maps::render(f, area, app),
+    match app.surface() {
+        Surface::BoardList => views::list::render(f, area, app),
+        Surface::BoardKanban => views::kanban::render(f, area, app),
+        Surface::Frontier => views::frontier::render(f, area, app),
+        Surface::Maps => views::maps::render(f, area, app),
     }
 }

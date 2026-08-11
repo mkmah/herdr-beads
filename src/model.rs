@@ -93,6 +93,31 @@ pub enum DisplayMode {
     Kanban,
 }
 
+/// A concrete renderable surface: the active context plus, for Board, the
+/// display mode. The single source of "which screen is up", shared by the
+/// activity-bar title and the status-bar footer — the footer may only list
+/// the keys valid on the surface it is drawn for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    BoardList,
+    BoardKanban,
+    Frontier,
+    Maps,
+}
+
+impl Surface {
+    /// The surface the given context/display-mode pair renders. Frontier and
+    /// Maps ignore the display mode (they always render lists).
+    pub fn board(context: Context, display: DisplayMode) -> Surface {
+        match (context, display) {
+            (Context::Board, DisplayMode::Kanban) => Surface::BoardKanban,
+            (Context::Board, _) => Surface::BoardList,
+            (Context::Frontier, _) => Surface::Frontier,
+            (Context::Maps, _) => Surface::Maps,
+        }
+    }
+}
+
 /// Which surface owns the keyboard's j/k movement: the side stack (its
 /// selection is the active context) or the large main view (its selection is
 /// a bead row).
@@ -115,6 +140,14 @@ mod tests {
         assert_eq!(Context::Board.title(), "Board");
         assert_eq!(Context::Frontier.title(), "Frontier");
         assert_eq!(Context::Maps.title(), "Maps");
+    }
+
+    #[test]
+    fn surface_is_the_active_context_plus_the_board_display_mode() {
+        assert_eq!(Surface::board(Context::Board, DisplayMode::List), Surface::BoardList);
+        assert_eq!(Surface::board(Context::Board, DisplayMode::Kanban), Surface::BoardKanban);
+        assert_eq!(Surface::board(Context::Frontier, DisplayMode::Kanban), Surface::Frontier);
+        assert_eq!(Surface::board(Context::Maps, DisplayMode::List), Surface::Maps);
     }
 
     #[test]

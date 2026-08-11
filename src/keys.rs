@@ -2,9 +2,57 @@
 
 use crate::app::App;
 use crate::input::InputKind;
-use crate::model::{Context, Focus};
+use crate::model::{Context, Focus, Surface};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+
+/// The status-bar footer for the current surface: the 5-8 keys valid right
+/// now in the current context/display mode. Keys that are inert in the current
+/// surface are omitted entirely (never greyed out) — Shift+K lists only where
+/// the Board can toggle List⇄Kanban, Space/L only in the Frontier, h/l only
+/// where a horizontal axis exists (Kanban columns, Frontier map folds). Each
+/// surface's set is a literal, importance-ordered list — ordering is part of
+/// what the footer says, so there is no shared baseline to factor out. The
+/// footer switches with the display mode and the context.
+pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    match app.surface() {
+        Surface::BoardKanban => vec![
+            ("Tab", "focus"),
+            ("j/k", "move"),
+            ("h/l", "columns"),
+            ("Shift+K", "back to list"),
+            ("Enter", "detail"),
+            ("c", "claim"),
+            ("?", "help"),
+        ],
+        Surface::BoardList => vec![
+            ("Tab", "focus"),
+            ("j/k", "move"),
+            ("Shift+K", "kanban"),
+            ("Enter", "detail"),
+            ("c", "claim"),
+            ("a", "new"),
+            ("/", "filter"),
+            ("?", "help"),
+        ],
+        Surface::Frontier => vec![
+            ("Tab", "focus"),
+            ("j/k", "move"),
+            ("h/l", "fold"),
+            ("Space/L", "launch"),
+            ("Enter", "detail"),
+            ("C", "done/blocked"),
+            ("?", "help"),
+        ],
+        Surface::Maps => vec![
+            ("Tab", "focus"),
+            ("j/k", "move"),
+            ("Enter", "detail"),
+            ("/", "filter"),
+            ("?", "help"),
+        ],
+    }
+}
 
 pub fn help_lines() -> Vec<(&'static str, &'static str)> {
     vec![
@@ -373,5 +421,123 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char(' ') => app.open_launch_picker(),
         KeyCode::Char('L') => app.open_launch_picker(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::model::{DisplayMode, Mode, Scope};
+
+    fn app() -> App {
+        App::base(Mode::Popup, Scope::Repo)
+    }
+
+    fn key_labels(a: &App) -> Vec<&'static str> {
+        footer_hints(a).into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn board_list_footer_omits_surface_inert_keys() {
+        let mut a = app();
+        a.context = Context::Board;
+        a.display = DisplayMode::List;
+        let keys = key_labels(&a);
+        assert!(keys.contains(&"Shift+K"), "board can toggle List→Kanban");
+        assert!(keys.contains(&"/"), "list filtering is live");
+        assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
+        assert!(!keys.contains(&"h/l"), "no horizontal axis in the list");
+        assert!(!keys.contains(&"C"), "done/blocked is Frontier-only");
+        assert!(
+            (5..=8).contains(&footer_hints(&a).len()),
+            "footer stays 5-8 keys, got {}",
+            footer_hints(&a).len()
+        );
+    }
+
+    #[test]
+    fn board_kanban_footer_gains_the_horizontal_axis() {
+        let mut a = app();
+        a.context = Context::Board;
+        a.display = DisplayMode::Kanban;
+        let keys = key_labels(&a);
+        assert!(keys.contains(&"h/l"), "kanban has a horizontal axis");
+        assert!(keys.contains(&"Shift+K"), "still lists the way back to list");
+        assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
+        assert!((5..=8).contains(&footer_hints(&a).len()));
+    }
+
+    #[test]
+    fn frontier_footer_lists_launch_and_fold_only_there() {
+        let mut a = app();
+        a.context = Context::Frontier;
+        let keys = key_labels(&a);
+        assert!(keys.contains(&"Space/L"), "frontier rows launch");
+        assert!(keys.contains(&"h/l"), "frontier folds maps on h/l");
+        assert!(keys.contains(&"C"), "done/blocked is a frontier key");
+        assert!(!keys.contains(&"Shift+K"), "no List⇄Kanban in frontier");
+        assert!(!keys.contains(&"a"), "new-bead key is board-scoped");
+        assert!((5..=8).contains(&footer_hints(&a).len()));
+    }
+
+    #[test]
+    fn maps_footer_stays_minimal_without_board_or_frontier_keys() {
+        let mut a = app();
+        a.context = Context::Maps;
+        let keys = key_labels(&a);
+        assert!(keys.contains(&"Enter") && keys.contains(&"/"));
+        assert!(!keys.contains(&"Shift+K"), "no board display modes");
+        assert!(!keys.contains(&"Space/L"), "no launch in the map index");
+        assert!(!keys.contains(&"h/l"), "no horizontal axis in maps");
+        assert!(!keys.contains(&"C"));
+        assert!((5..=8).contains(&footer_hints(&a).len()));
+    }
+
+    #[test]
+    fn footer_changes_when_the_display_mode_toggles() {
+        let mut a = app();
+        a.context = Context::Board;
+        a.display = DisplayMode::List;
+        let before = key_labels(&a);
+        a.toggle_display();
+        assert_eq!(a.display, DisplayMode::Kanban);
+        let after = key_labels(&a);
+        assert_ne!(before, after, "footer must follow the List⇄Kanban toggle");
+        assert!(after.contains(&"h/l") && before.contains(&"/"));
+    }
+
+    #[test]
+    fn footer_changes_when_the_context_changes() {
+        let mut a = app();
+        a.context = Context::Board;
+        a.display = DisplayMode::List;
+        let board = key_labels(&a);
+        a.set_context(Context::Frontier);
+        let frontier = key_labels(&a);
+        assert_ne!(board, frontier, "footer must follow the context");
+        assert!(frontier.contains(&"Space/L") && board.contains(&"Shift+K"));
+    }
+
+    #[test]
+    fn status_bar_renders_the_current_surfaces_keys() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        a.context = Context::Frontier;
+        let mut term = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut a)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Space/L"), "frontier footer shows launch");
+        assert!(text.contains("done/blocked"), "frontier footer shows its key");
+        assert!(
+            !text.contains("Shift+K"),
+            "inert board keys are omitted, not greyed"
+        );
     }
 }

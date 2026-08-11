@@ -2,10 +2,10 @@
 //! help overlay.
 
 use crate::app::{App, Hits};
-use crate::config::{Config, Surface};
+use crate::config::{Config, Surface as ConfigSurface};
 use crate::form::CreateForm;
 use crate::keys::help_lines;
-use crate::model::{status_label, Context, DisplayMode, Focus};
+use crate::model::{status_label, Context, Focus, Surface};
 use crate::ui::theme;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -49,11 +49,11 @@ pub fn render_activity_bar(f: &mut Frame, area: Rect, app: &mut App) {
     let mut spans: Vec<Span> = Vec::new();
     spans.push(Span::styled(" ", Style::default()));
 
-    let name = match (app.context, app.display) {
-        (Context::Board, DisplayMode::Kanban) => "Board · Kanban",
-        (Context::Board, _) => "Board · List",
-        (Context::Frontier, _) => "Frontier",
-        (Context::Maps, _) => "Maps",
+    let name = match app.surface() {
+        Surface::BoardKanban => "Board · Kanban",
+        Surface::BoardList => "Board · List",
+        Surface::Frontier => "Frontier",
+        Surface::Maps => "Maps",
     };
     spans.push(Span::styled(
         format!(" {name} "),
@@ -118,11 +118,11 @@ pub fn render_side_stack(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 pub fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
-    let hint = if app.context == Context::Frontier {
-        "Space / L launch · j/k move · Enter detail · C done/blocked · ? help"
-    } else {
-        "Tab focus · j/k move · Shift+K list/kanban · c claim · x close · a new · / filter · ? help"
-    };
+    let hint = crate::keys::footer_hints(app)
+        .into_iter()
+        .map(|(k, d)| format!("{k} {d}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
     let left = Span::styled(
         format!(" {} ", app.status_msg),
         Style::default().fg(theme::GREEN),
@@ -390,7 +390,7 @@ pub fn render_launch_picker(
     f.buffer_mut()
         .set_string(inner.x, y, "  Surface", label_style(FIELD_SURFACE));
     let mut x = val_x;
-    for s in Surface::all() {
+    for s in ConfigSurface::all() {
         let active = picker.surface == s;
         let w = (s.as_str().len() + 2) as u16;
         let chip = Rect::new(x, y, w, 1);

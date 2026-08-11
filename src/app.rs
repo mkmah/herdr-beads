@@ -3,13 +3,13 @@
 
 use crate::bd;
 use crate::bd::types::Bead;
-use crate::config::{Config, Surface};
+use crate::config::{Config, Surface as ConfigSurface};
 use crate::form::CreateForm;
 use crate::frontier::{self, Kind};
 use crate::input::{Input, InputKind};
 use crate::launch::LaunchPicker;
 use crate::launcher;
-use crate::model::{Context, DisplayMode, Focus, Mode, Scope, STATUS_ORDER};
+use crate::model::{Context, DisplayMode, Focus, Mode, Scope, Surface, STATUS_ORDER};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 
@@ -32,7 +32,7 @@ pub struct Hits {
     /// The launch picker's [Copy] footer button.
     pub copy_button: Option<Rect>,
     /// The launch picker's surface chips ([tab] / [pane]) for chip clicks.
-    pub surface_chips: Vec<(Surface, Rect)>,
+    pub surface_chips: Vec<(ConfigSurface, Rect)>,
     /// The launch picker's agent dropdown toggle ("▾" beside the agent name).
     pub agent_popover_toggle: Option<Rect>,
     /// The launch picker's agent dropdown options (agent, rect); shown when the
@@ -951,6 +951,14 @@ impl App {
         self.focus = f;
     }
 
+    /// The concrete surface the main view renders right now: the active
+    /// context plus, for Board, the display mode. Shared by the activity-bar
+    /// title and the status-bar footer, so surface-conditional UI always keys
+    /// off the same dispatch.
+    pub fn surface(&self) -> Surface {
+        Surface::board(self.context, self.display)
+    }
+
     pub fn toggle_focus(&mut self) {
         self.focus = if self.focus == Focus::Side {
             Focus::Main
@@ -1470,10 +1478,10 @@ mod tests {
         app.open_launch_picker();
         // Pane is wired: the plan carries the pane surface and, by default, focus.
         let p = app.launch_picker.as_mut().unwrap();
-        p.surface = Surface::Pane;
+        p.surface = ConfigSurface::Pane;
         assert_eq!(p.surface_label(), "pane");
         let plan = p.plan(&app.config, ".", true);
-        assert_eq!(plan.surface, Surface::Pane);
+        assert_eq!(plan.surface, ConfigSurface::Pane);
         assert!(plan.focus, "Enter launches must take focus");
         assert!(
             app.launch_picker.is_some(),
