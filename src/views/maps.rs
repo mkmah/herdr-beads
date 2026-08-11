@@ -78,6 +78,14 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         ids.push(Some(row.id.clone()));
     }
 
+    if !maps.is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            "  Space / L: launch wayfinder · Enter: detail",
+            Style::default().fg(theme::OVERLAY0),
+        )]));
+        ids.push(None);
+    }
+
     if maps.is_empty() {
         lines.push(Line::from(Span::styled(
             "  no wayfinder maps - tag an epic wayfinder:map to map the work",

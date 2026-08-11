@@ -53,6 +53,7 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Surface::Maps => vec![
             ("Tab", "focus"),
             ("j/k", "move"),
+            ("Space/L", "launch"),
             ("z", "zoom"),
             ("c", "actions"),
             (":", "cmd"),
@@ -73,7 +74,10 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("[ ]", "jump to prev / next status group (Board only)"),
         ("z / Enter", "zoom a bead's full Detail (z / Esc back)"),
         ("f / ⏎", "zoom: focus next linked bead / jump to it"),
-        ("Space / L", "frontier: open the launch picker"),
+        (
+            "Space / L",
+            "frontier/maps: open the launch picker on a map or child row",
+        ),
         (
             "Enter · Ctrl+Enter",
             "in the launch picker: launch focused / keep the board (Esc cancels)",
@@ -81,7 +85,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("c", "centered action menu on the selected bead"),
         (
             ":",
-            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit",
+            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit · :wayfinder <id> · :implement <id>",
         ),
         ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
@@ -453,8 +457,16 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('r') => app.reload(),
         KeyCode::Char('f') => app.toggle_zoom(),
-        KeyCode::Char(' ') => app.open_launch_picker(),
-        KeyCode::Char('L') => app.open_launch_picker(),
+        // Space/L is the launch shortcut on the surfaces that show maps and
+        // frontier children (Frontier, Maps). Launchability itself is a row
+        // property, so the c menu and the :wayfinder/:implement verbs still
+        // fire on a map/child row in any context — this key just isn't bound
+        // on the Board home screen.
+        KeyCode::Char(' ') | KeyCode::Char('L') => {
+            if matches!(app.context, Context::Frontier | Context::Maps) {
+                app.open_launch_picker();
+            }
+        }
         _ => {}
     }
 }
@@ -526,7 +538,7 @@ mod tests {
         assert!(keys.contains(&"Shift+K"), "board can toggle List→Kanban");
         assert!(keys.contains(&"v"), "board move mode is listed");
         assert!(keys.contains(&"/"), "list filtering is live");
-        assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
+        assert!(!keys.contains(&"Space/L"), "Space/L is Frontier/Maps only");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in the list");
         assert!(!keys.contains(&"C"), "done/blocked is Frontier-only");
         assert!(
@@ -547,7 +559,7 @@ mod tests {
             keys.contains(&"Shift+K"),
             "still lists the way back to list"
         );
-        assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
+        assert!(!keys.contains(&"Space/L"), "Space/L is Frontier/Maps only");
         assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 
@@ -569,16 +581,92 @@ mod tests {
     }
 
     #[test]
-    fn maps_footer_stays_minimal_without_board_or_frontier_keys() {
+    fn maps_footer_stays_minimal_without_board_or_kanban_keys() {
         let mut a = app();
         a.context = Context::Maps;
         let keys = key_labels(&a);
         assert!(keys.contains(&"z") && keys.contains(&"/"));
+        assert!(keys.contains(&"Space/L"), "maps launch the selected map");
         assert!(!keys.contains(&"Shift+K"), "no board display modes");
-        assert!(!keys.contains(&"Space/L"), "no launch in the map index");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in maps");
         assert!(!keys.contains(&"C"));
         assert!((5..=9).contains(&footer_hints(&a).len()));
+    }
+
+    #[test]
+    fn space_key_launches_in_frontier_and_maps_but_not_board() {
+        use crate::bd::types::Bead;
+        // A ready map + its frontier child, with a closed bead in the fold.
+        fn map_beads() -> Vec<Bead> {
+            vec![
+                Bead {
+                    id: "map-1".into(),
+                    title: "Map One".into(),
+                    status: "open".into(),
+                    issue_type: "epic".into(),
+                    labels: vec!["wayfinder:map".into()],
+                    ..Default::default()
+                },
+                Bead {
+                    id: "m1".into(),
+                    title: "Child One".into(),
+                    status: "open".into(),
+                    issue_type: "task".into(),
+                    labels: vec!["wayfinder:map".into()],
+                    dependencies: vec![crate::bd::types::Dependency {
+                        depends_on_id: Some("map-1".into()),
+                        edge_kind: Some("parent-child".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ]
+        }
+        // Space in Frontier on a map row opens the picker prefilled.
+        let mut a = app();
+        a.beads = map_beads();
+        a.context = Context::Frontier;
+        a.selected = Some("map-1".into());
+        handle_key(&mut a, key(KeyCode::Char(' ')));
+        let p = a.launch_picker.as_ref().expect("Space launches a map row");
+        assert!(p.map_row);
+        assert_eq!(p.command, "/wayfinder map-1");
+        // Space in Maps on a map row opens the picker too.
+        let mut a = app();
+        a.beads = map_beads();
+        a.context = Context::Maps;
+        a.selected = Some("map-1".into());
+        handle_key(&mut a, key(KeyCode::Char(' ')));
+        assert_eq!(
+            a.launch_picker.as_ref().map(|p| p.id.clone()),
+            Some("map-1".into())
+        );
+        // L does the same.
+        let mut a = app();
+        a.beads = map_beads();
+        a.context = Context::Frontier;
+        a.selected = Some("m1".into());
+        handle_key(&mut a, key(KeyCode::Char('L')));
+        assert_eq!(
+            a.launch_picker.as_ref().map(|p| p.map_row),
+            Some(false),
+            "L launches a frontier child as implement"
+        );
+        // Space in Board is inert (launch lives behind the c menu / : bar there).
+        let mut a = app();
+        a.beads = map_beads();
+        a.context = Context::Board;
+        a.selected = Some("map-1".into());
+        handle_key(&mut a, key(KeyCode::Char(' ')));
+        assert!(a.launch_picker.is_none(), "Space is not bound on the Board");
+        // ...but the c menu still offers launch on that same Board map row.
+        a.open_action_menu();
+        assert!(
+            crate::app::action_menu_items(&a)
+                .iter()
+                .any(|(l, _)| l == "Launch wayfinder"),
+            "the c menu offers launch on a Board map row"
+        );
     }
 
     #[test]
@@ -628,6 +716,11 @@ mod tests {
         assert!(
             help_lines().iter().any(|(k, _)| *k == ":"),
             "the : command bar is documented in help"
+        );
+        let colon_line = help_lines().iter().find(|(k, _)| *k == ":").unwrap().1;
+        assert!(
+            colon_line.contains(":wayfinder <id>") && colon_line.contains(":implement <id>"),
+            "help documents the launch verbs, got: {colon_line}"
         );
     }
 

@@ -82,10 +82,12 @@ impl Hits {
 
 /// The centered `c` action menu's items, in order. Every item maps to the same
 /// App mutation its `:` verb does (claim → `:claim`, close → `:close <reason>`,
-/// status → `:status <status>`, etc.). Create/edit open the compact form; the
-/// wayfinder launch lands in herdr-beads-yqn.3.5.
+/// status → `:status <status>`, etc.). Create/edit open the compact form;
+/// Launch opens the picker on a map (wayfinder) or frontier child (implement)
+/// row — see `action_menu_items`, which offers it only on launchable rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
+    Launch,
     Claim,
     Close,
     Status,
@@ -96,16 +98,46 @@ pub enum MenuAction {
     Edit,
 }
 
-pub const ACTION_ITEMS: &[(&str, MenuAction)] = &[
-    ("Claim", MenuAction::Claim),
-    ("Close", MenuAction::Close),
-    ("Set status", MenuAction::Status),
-    ("Set priority", MenuAction::Priority),
-    ("Add note", MenuAction::Note),
-    ("Add comment", MenuAction::Comment),
-    ("Create", MenuAction::Create),
-    ("Edit", MenuAction::Edit),
-];
+/// The `c` action menu's items for the current selection. The static CRUD set
+/// is always present; the Launch item leads the menu only when the selected
+/// row is a launchable map (Launch wayfinder) or frontier child (Launch
+/// implement). Rendering, stepping, and running all read this one list, so the
+/// offered items and the item that runs can never drift apart.
+pub fn action_menu_items(app: &App) -> Vec<(String, MenuAction)> {
+    let mut items: Vec<(String, MenuAction)> = Vec::new();
+    for (label, action) in [
+        ("Claim", MenuAction::Claim),
+        ("Close", MenuAction::Close),
+        ("Set status", MenuAction::Status),
+        ("Set priority", MenuAction::Priority),
+        ("Add note", MenuAction::Note),
+        ("Add comment", MenuAction::Comment),
+    ] {
+        items.push((label.to_string(), action));
+    }
+    // Launch sits with the row-level actions, offered only on a launchable
+    // map (Launch wayfinder) or frontier child (Launch implement) row. It is
+    // NOT first: the menu opens with the cursor on Claim (the default for
+    // every row), so c+Enter never fires an accidental handoff — Launch is
+    // offered, never sprung.
+    if let Some(map_row) = app
+        .selected
+        .as_deref()
+        .and_then(|id| app.launch_kind_of(id))
+    {
+        items.push((
+            if map_row {
+                "Launch wayfinder".into()
+            } else {
+                "Launch implement".into()
+            },
+            MenuAction::Launch,
+        ));
+    }
+    items.push(("Create".into(), MenuAction::Create));
+    items.push(("Edit".into(), MenuAction::Edit));
+    items
+}
 
 /// The open `c` action menu: the bead it opened on and the selected item. The
 /// two travel together — opening sets both, closing drops both.
@@ -142,6 +174,10 @@ pub enum Cmd {
     Create,
     /// `:edit` — open the edit flow prefilled from the selected bead.
     Edit,
+    /// `:wayfinder <id>` — open the launch picker on a MAP row (wayfinder).
+    Wayfinder(String),
+    /// `:implement <id>` — open the launch picker on a frontier CHILD row.
+    Implement(String),
 }
 
 /// Parse `0-4` into a priority, shared by the `:priority <n>` verb and the
@@ -183,6 +219,22 @@ pub fn parse_command(raw: &str) -> Result<Cmd, String> {
         "comment" => Ok(Cmd::Comment),
         "create" => Ok(Cmd::Create),
         "edit" => Ok(Cmd::Edit),
+        "wayfinder" => {
+            let id = args.split_whitespace().next().unwrap_or("");
+            if id.is_empty() {
+                Err("wayfinder needs a map id: :wayfinder <id>".into())
+            } else {
+                Ok(Cmd::Wayfinder(id.into()))
+            }
+        }
+        "implement" => {
+            let id = args.split_whitespace().next().unwrap_or("");
+            if id.is_empty() {
+                Err("implement needs a child id: :implement <id>".into())
+            } else {
+                Ok(Cmd::Implement(id.into()))
+            }
+        }
         other => Err(format!("unknown command: :{other}")),
     }
 }
@@ -838,26 +890,30 @@ impl App {
         self.error_toast = None;
     }
 
-    /// Move the action menu's cursor by `delta`, clamped at either end.
+    /// Move the action menu's cursor by `delta`, clamped at either end. The
+    /// item count is the live `action_menu_items` list, so the cursor stays
+    /// valid when a Launch item is present or absent.
     pub fn menu_step(&mut self, delta: i32) {
+        let n = action_menu_items(self).len() as i32;
         if let Some(m) = self.action_menu.as_mut() {
-            let n = ACTION_ITEMS.len() as i32;
             m.cursor = (m.cursor as i32 + delta).clamp(0, n - 1) as usize;
         }
     }
 
-    /// Run the action menu's selected item. Claim, create, and edit dispatch
-    /// directly; every other item opens its bottom-bar prompt (which validates
-    /// and dispatches on submit) — the same mutation its `:` verb runs.
+    /// Run the action menu's selected item. Launch, claim, create, and edit
+    /// dispatch directly; every other item opens its bottom-bar prompt (which
+    /// validates and dispatches on submit) — the same mutation its `:` verb
+    /// runs.
     pub fn run_menu_action(&mut self) {
         let Some(id) = self.selected.clone() else {
             self.close_action_menu();
             return;
         };
+        let items = action_menu_items(self);
         let action = self
             .action_menu
             .as_ref()
-            .and_then(|m| ACTION_ITEMS.get(m.cursor))
+            .and_then(|m| items.get(m.cursor))
             .map(|(_, a)| *a);
         let Some(action) = action else {
             self.close_action_menu();
@@ -865,6 +921,7 @@ impl App {
         };
         self.close_action_menu();
         match action {
+            MenuAction::Launch => self.open_launch_picker(),
             MenuAction::Claim => self.claim_selected(),
             MenuAction::Create => self.open_create_form(),
             MenuAction::Edit => self.open_edit_form(),
@@ -1065,33 +1122,64 @@ impl App {
 
     // ---------------------------------------------------------- launch
 
-    /// The selected row's launch kind, when it is a READY frontier row: a map
-    /// row (wayfinder) or a ticket row (implement). Only ready rows — rows the
-    /// frontier shows as takeable work, not the folded done/blocked section —
-    /// can be launched. The single source of "is this row launchable?".
-    fn ready_launch_row(&self) -> Option<(String, bool)> {
-        if self.context != Context::Frontier {
-            return None;
-        }
-        let id = self.selected.as_ref()?;
-        let row = self.frontier_visible().into_iter().find(|r| r.id == *id)?;
-        if row.kind == Kind::Folded {
-            // A done/blocked row is not ready work: the launch key does nothing.
-            return None;
-        }
-        Some((id.clone(), row.kind == Kind::Map))
+    /// The launch kind of a bead: `Some(true)` for a ready map row (wayfinder
+    /// template), `Some(false)` for a ready frontier child (implement
+    /// template), `None` for every other row. Built from the pure frontier
+    /// index so the launch doors (Space/L, the c menu, `:wayfinder`/
+    /// `:implement`) share ONE notion of "is this launchable?" — a folded
+    /// done/blocked row, an other-ready row, and a plain board task never
+    /// launch. The kind travels with the row, not the context it's viewed in.
+    fn launch_kind_of(&self, id: &str) -> Option<bool> {
+        frontier::frontier_rows(&self.beads)
+            .into_iter()
+            .find(|r| r.id == id)
+            .and_then(|r| match r.kind {
+                Kind::Map => Some(true),
+                Kind::Child => Some(false),
+                _ => None,
+            })
     }
 
-    /// Open the Frontier launch picker for the selected row, pre-filled from
-    /// the launch config. The row's kind decides the command template: a map
-    /// row launches wayfinder, anything else launches implement. Only ready
-    /// frontier rows open the picker; the launch keys on a folded/other-view
-    /// row no-op.
+    /// Open the launch picker for the selected row, pre-filled from the launch
+    /// config. The row's kind decides the command template: a map row launches
+    /// wayfinder, a frontier child launches implement. Only map/child rows
+    /// open the picker (and from any context — Maps, Frontier, or the Board);
+    /// every other row no-ops.
     pub fn open_launch_picker(&mut self) {
-        let Some((id, map_row)) = self.ready_launch_row() else {
+        let Some(id) = self.selected.clone() else {
             return;
         };
-        self.launch_picker = Some(LaunchPicker::new(&self.config, &id, map_row));
+        if let Some(map_row) = self.launch_kind_of(&id) {
+            self.launch_picker = Some(LaunchPicker::new(&self.config, &id, map_row));
+        }
+    }
+
+    /// Open the launch picker for an explicit id from the `:` doors —
+    /// `:wayfinder <id>` demands a map row, `:implement <id>` a frontier
+    /// child. A wrong-kind or non-launchable id lands as an error toast with
+    /// no side effect. The picker itself is the unchanged Frontier picker.
+    pub fn open_launch_picker_for(&mut self, id: &str, want_map: bool) {
+        match self.launch_kind_of(id) {
+            Some(map_row) if map_row == want_map => {
+                self.launch_picker = Some(LaunchPicker::new(&self.config, id, map_row));
+            }
+            Some(_) => {
+                self.show_error(format!(
+                    "{id} is the other launch kind — try :{verb} {id}",
+                    verb = if want_map { "implement" } else { "wayfinder" }
+                ));
+            }
+            None => {
+                let what = if want_map {
+                    "a map"
+                } else {
+                    "a frontier child"
+                };
+                self.show_error(format!(
+                    "{id} is not {what} — only map and frontier child rows launch"
+                ));
+            }
+        }
     }
 
     /// Cancel the launch picker with no side effect (Esc).
@@ -1228,6 +1316,8 @@ impl App {
         match parse_command(line) {
             Err(err) => self.show_error(err),
             Ok(Cmd::Create) => self.open_create_form(),
+            Ok(Cmd::Wayfinder(id)) => self.open_launch_picker_for(&id, true),
+            Ok(Cmd::Implement(id)) => self.open_launch_picker_for(&id, false),
             Ok(verb) => {
                 let Some(id) = self.selected.clone() else {
                     self.show_error("no selected bead");
@@ -1241,7 +1331,9 @@ impl App {
                     Cmd::Status(status) => self.apply_status_input(&id, &status),
                     Cmd::Note => self.open_input(InputKind::Note(id)),
                     Cmd::Comment => self.open_input(InputKind::Comment(id)),
-                    Cmd::Create => unreachable!("handled above"),
+                    Cmd::Create | Cmd::Wayfinder(_) | Cmd::Implement(_) => {
+                        unreachable!("handled above")
+                    }
                 }
             }
         }
@@ -1726,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn space_is_a_noop_on_a_folded_and_on_non_frontier_rows() {
+    fn launch_keys_noop_on_folded_other_and_plain_rows() {
         // A closed row sits in the folded section: not ready work, Space must
         // do nothing (no picker, no plan) even with show-done on.
         let mut app = frontier_app();
@@ -1735,15 +1827,114 @@ mod tests {
         app.open_launch_picker();
         assert!(app.launch_picker.is_none(), "closed rows must not launch");
 
-        // Outside the Frontier context there is no launch key at all.
+        // An other-ready row is not a map or frontier child: no launch either.
         let mut app = frontier_app();
-        app.set_context(Context::Board);
-        app.select("map-1".into());
+        app.select("other-1".into());
         app.open_launch_picker();
         assert!(
             app.launch_picker.is_none(),
-            "Space outside the Frontier context must no-op"
+            "other-ready rows must not launch"
         );
+
+        // A plain task with no map parent is not launchable in any context.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("plain", "open")];
+        app.selected = Some("plain".into());
+        app.open_launch_picker();
+        assert!(app.launch_picker.is_none());
+    }
+
+    #[test]
+    fn launch_opens_on_a_map_or_child_row_in_any_context() {
+        // Launchability is a property of the ROW (map → wayfinder, frontier
+        // child → implement), not the context: the same map bead launches
+        // from the Maps context and from the Board.
+        for (context, id, map_row, command) in [
+            (Context::Frontier, "map-1", true, "/wayfinder map-1"),
+            (Context::Maps, "map-1", true, "/wayfinder map-1"),
+            (Context::Board, "map-1", true, "/wayfinder map-1"),
+            (Context::Frontier, "m1", false, "/implement m1"),
+            (Context::Maps, "m1", false, "/implement m1"),
+        ] {
+            let mut app = frontier_app();
+            app.set_context(context);
+            app.select(id.into());
+            app.open_launch_picker();
+            let p = app
+                .launch_picker
+                .as_ref()
+                .unwrap_or_else(|| panic!("{context:?} row {id} must launch"));
+            assert_eq!(p.map_row, map_row, "row {id} in {context:?}");
+            assert_eq!(p.command, command, "row {id} in {context:?}");
+            assert_eq!(p.id, id);
+        }
+    }
+
+    #[test]
+    fn wayfinder_verb_opens_the_picker_prefilled_for_a_map_row() {
+        let mut app = frontier_app();
+        app.dispatch_command("wayfinder map-1");
+        let p = app.launch_picker.as_ref().unwrap();
+        assert!(p.map_row);
+        assert_eq!(p.command, "/wayfinder map-1");
+        assert_eq!(p.id, "map-1");
+        assert_eq!(p.agent(&app.config), "opencode");
+        assert_eq!(p.surface_label(), "tab");
+    }
+
+    #[test]
+    fn implement_verb_opens_the_picker_prefilled_for_a_child_row() {
+        let mut app = frontier_app();
+        app.dispatch_command("implement m1");
+        let p = app.launch_picker.as_ref().unwrap();
+        assert!(!p.map_row);
+        assert_eq!(p.command, "/implement m1");
+        assert_eq!(p.id, "m1");
+    }
+
+    #[test]
+    fn launch_verbs_carry_their_own_id_without_a_selection() {
+        let mut app = frontier_app();
+        app.selected = None;
+        app.dispatch_command("wayfinder map-1");
+        assert_eq!(
+            app.launch_picker.as_ref().map(|p| p.id.clone()),
+            Some("map-1".into()),
+            "the verb's own id launches without a selection"
+        );
+    }
+
+    #[test]
+    fn launch_verbs_reject_the_wrong_row_kind() {
+        // A child given to :wayfinder is not a map: hint, don't open.
+        let mut app = frontier_app();
+        app.dispatch_command("wayfinder m1");
+        assert!(app.launch_picker.is_none());
+        assert!(
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains(":implement")),
+            "child under :wayfinder hints at :implement, got {:?}",
+            app.error_toast
+        );
+        // A map given to :implement is not a child: hint, don't open.
+        let mut app = frontier_app();
+        app.dispatch_command("implement map-1");
+        assert!(app.launch_picker.is_none());
+        assert!(
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains(":wayfinder")),
+            "map under :implement hints at :wayfinder, got {:?}",
+            app.error_toast
+        );
+        // A non-launchable row given either verb: no launch at all.
+        let mut app = frontier_app();
+        app.dispatch_command("wayfinder other-1");
+        assert!(app.launch_picker.is_none());
+        let mut app = frontier_app();
+        app.dispatch_command("implement other-1");
+        assert!(app.launch_picker.is_none());
     }
 
     #[test]
@@ -1936,14 +2127,12 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Down));
         assert_eq!(app.action_menu.as_ref().unwrap().cursor, 2);
         // j clamps at the last item, k clamps at the first.
-        for _ in 0..(crate::app::ACTION_ITEMS.len() * 2) {
+        let n = crate::app::action_menu_items(&app).len();
+        for _ in 0..(n * 2) {
             handle_key(&mut app, key(KeyCode::Char('j')));
         }
-        assert_eq!(
-            app.action_menu.as_ref().unwrap().cursor,
-            crate::app::ACTION_ITEMS.len() - 1
-        );
-        for _ in 0..(crate::app::ACTION_ITEMS.len() * 2) {
+        assert_eq!(app.action_menu.as_ref().unwrap().cursor, n - 1);
+        for _ in 0..(n * 2) {
             handle_key(&mut app, key(KeyCode::Char('k')));
         }
         assert_eq!(app.action_menu.as_ref().unwrap().cursor, 0);
@@ -2010,6 +2199,94 @@ mod tests {
         assert!(app.action_menu.is_some(), "menu stays open");
         assert_eq!(app.selected, before, "selection untouched by menu keys");
         assert!(!app.show_closed, "no board state changed behind the menu");
+    }
+
+    #[test]
+    fn menu_offers_launch_only_on_map_and_child_rows() {
+        let labels = |app: &App| -> Vec<String> {
+            crate::app::action_menu_items(app)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
+        };
+        // A map row launches wayfinder.
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        let l = labels(&app);
+        assert!(
+            l.contains(&"Launch wayfinder".into()),
+            "map rows launch wayfinder, got {l:?}"
+        );
+        assert!(!l.contains(&"Launch implement".into()));
+        // A frontier child launches implement.
+        let mut app = frontier_app();
+        app.select("m1".into());
+        let l = labels(&app);
+        assert!(
+            l.contains(&"Launch implement".into()),
+            "children launch implement, got {l:?}"
+        );
+        // An other-ready row and a plain task offer no launch at all.
+        let mut app = frontier_app();
+        app.select("other-1".into());
+        let l = labels(&app);
+        assert!(
+            !l.iter().any(|s| s.starts_with("Launch")),
+            "other rows offer no launch, got {l:?}"
+        );
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("plain", "open")];
+        app.selected = Some("plain".into());
+        let l = labels(&app);
+        assert!(
+            !l.iter().any(|s| s.starts_with("Launch")),
+            "plain rows offer no launch, got {l:?}"
+        );
+    }
+
+    #[test]
+    fn menu_launch_opens_the_picker_prefilled() {
+        use crate::keys::handle_key;
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_action_menu();
+        let launch_idx = crate::app::action_menu_items(&app)
+            .iter()
+            .position(|(_, a)| *a == MenuAction::Launch)
+            .expect("a map row's menu lists Launch");
+        for _ in 0..launch_idx {
+            handle_key(&mut app, key(KeyCode::Char('j')));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.action_menu.is_none(), "menu closes when launch runs");
+        let p = app
+            .launch_picker
+            .as_ref()
+            .expect("menu launch opens the picker");
+        assert!(p.map_row);
+        assert_eq!(p.command, "/wayfinder map-1");
+    }
+
+    #[test]
+    fn menu_launch_renders_on_a_map_row() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = frontier_app();
+        app.select("map-1".into());
+        app.open_action_menu();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("Launch wayfinder"),
+            "map menu shows the launch item"
+        );
+        assert!(text.contains("Claim"), "the regular actions stay");
     }
 
     // ---------------------------------------------------------- v move mode
@@ -2122,6 +2399,18 @@ mod tests {
         assert_eq!(parse_command("  CREATE  "), Ok(Cmd::Create));
         assert_eq!(parse_command("edit"), Ok(Cmd::Edit));
         assert_eq!(parse_command("  Edit "), Ok(Cmd::Edit));
+        assert_eq!(
+            parse_command("wayfinder map-1"),
+            Ok(Cmd::Wayfinder("map-1".into()))
+        );
+        assert_eq!(
+            parse_command("  WAYFINDER map-1 "),
+            Ok(Cmd::Wayfinder("map-1".into()))
+        );
+        assert_eq!(
+            parse_command("implement m1"),
+            Ok(Cmd::Implement("m1".into()))
+        );
     }
 
     #[test]
@@ -2142,6 +2431,12 @@ mod tests {
         assert!(parse_command("status")
             .unwrap_err()
             .contains("status needs a status"));
+        assert!(parse_command("wayfinder")
+            .unwrap_err()
+            .contains("wayfinder needs a map id"));
+        assert!(parse_command("implement")
+            .unwrap_err()
+            .contains("implement needs a child id"));
         assert!(parse_command("frobnicate")
             .unwrap_err()
             .contains("unknown command"));
@@ -2301,13 +2596,14 @@ mod tests {
     #[test]
     fn menu_create_and_edit_open_the_flow() {
         use crate::keys::handle_key;
+        let items = crate::app::action_menu_items(&menu_app("a"));
         // Locate the items by action, not hardcoded index, so reordering the
         // menu never silently breaks this test.
-        let create_idx = ACTION_ITEMS
+        let create_idx = items
             .iter()
             .position(|(_, a)| *a == MenuAction::Create)
             .expect("menu lists Create");
-        let edit_idx = ACTION_ITEMS
+        let edit_idx = items
             .iter()
             .position(|(_, a)| *a == MenuAction::Edit)
             .expect("menu lists Edit");

@@ -225,14 +225,14 @@ pub fn render_error_toast(f: &mut Frame, area: Rect, toast: &crate::app::Toast) 
 /// small popup. j/k pick, Enter runs, Esc closes — keyboard-only (see the key
 /// dispatch in keys.rs).
 pub fn render_action_menu(f: &mut Frame, area: Rect, app: &App) {
-    use crate::app::ACTION_ITEMS;
     let Some(menu) = app.action_menu.as_ref() else {
         return;
     };
     let Some(b) = app.selected_bead() else {
         return;
     };
-    let h = ACTION_ITEMS.len() as u16 + 5; // content lines + both borders
+    let items = crate::app::action_menu_items(app);
+    let h = items.len() as u16 + 5; // content lines + both borders
     let w = 38u16.min(area.width);
     let h = h.min(area.height);
     let rect = Rect::new(
@@ -257,7 +257,7 @@ pub fn render_action_menu(f: &mut Frame, area: Rect, app: &App) {
         ),
     ]));
     lines.push(Line::raw(""));
-    for (i, (label, _)) in ACTION_ITEMS.iter().enumerate() {
+    for (i, (label, _)) in items.iter().enumerate() {
         let sel = i == menu.cursor;
         lines.push(Line::from(vec![
             Span::raw("  "),
@@ -267,7 +267,7 @@ pub fn render_action_menu(f: &mut Frame, area: Rect, app: &App) {
             ),
             Span::raw(" "),
             Span::styled(
-                *label,
+                label.as_str(),
                 Style::default().fg(if sel { theme::TEXT } else { theme::OVERLAY1 }),
             ),
         ]));
