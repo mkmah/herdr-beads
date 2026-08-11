@@ -16,6 +16,16 @@ pub const SIDE_STACK_W: u16 = 14;
 pub fn render(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     let area = f.area();
+
+    // The Zoom view owns the whole terminal while open: the shell (activity
+    // bar, side stack, board, status bar) recedes entirely. The zoom view
+    // draws its own full-screen frame. No other overlay can be open at the
+    // same time (the zoom swallows every key that could open one).
+    if app.zoom.is_some() {
+        views::detail::render_zoom(f, area, app);
+        return;
+    }
+
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
@@ -38,29 +48,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
     };
     app.hits.side_rect = side;
 
-    let want_detail = app.show_detail && !is_kanban(app);
-    if want_detail && main_area.width > 70 {
-        // wide: detail beside the board
-        let detail_w = (main_area.width / 3).clamp(30, 52);
-        let cols =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(detail_w)]).split(main_area);
-        render_view(f, cols[0], app);
-        views::detail::render_side(f, cols[1], app);
-    } else if want_detail {
-        // narrow sidebar: float the detail on top of the main view (Clear-backed
-        // modal) instead of splitting it below, so the full view stays put and
-        // the side stack stays visible.
-        render_view(f, main_area, app);
-        views::detail::render_float(f, main_area, app);
-    } else {
-        render_view(f, main_area, app);
-    }
+    render_view(f, main_area, app);
 
     widgets::render_status_bar(f, rows[2], app);
 
-    if app.detail_modal {
-        views::detail::render_modal(f, area, app);
-    }
     if let Some(fm) = app.create_form.as_ref() {
         widgets::render_create_form(f, area, fm);
     }
@@ -76,12 +67,6 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if app.status_pick {
         widgets::render_status_pick(f, area, app);
     }
-}
-
-/// True when the Board is rendering as Kanban (the only surface where the
-/// detail pane collapses into the modal rather than splitting the layout).
-pub fn is_kanban(app: &App) -> bool {
-    app.surface() == Surface::BoardKanban
 }
 
 fn render_view(f: &mut Frame, area: Rect, app: &mut App) {

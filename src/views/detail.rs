@@ -1,27 +1,25 @@
-//! The detail pane/modal: full bead info, enriched by `bd show` when cached.
-//! Both the side dock and the floating modal render the same ordered line
-//! model through one scrollable helper, so the two surfaces cannot drift. The
-//! modal (~85 x 88% of the terminal) and the dock differ only in their scroll
-//! source: the modal owns its keys (j/k, ↑/↓, PgUp/PgDn, Home/End, wheel),
-//! the dock scrolls on wheel-hover only. A thin right-edge scrollbar renders
-//! only when content overflows.
+//! The Zoom view: a bead's full Detail, enriched by `bd show` when cached.
+//! `render_zoom` fills the whole terminal with the ordered line model through
+//! the shared scrollable helper (j/k, ↑/↓, PgUp/PgDn, Home/End, wheel). A thin
+//! right-edge scrollbar renders only when content overflows. The old Detail
+//! modal and side-dock pane are gone — zoom is the only place a bead's rich
+//! detail is shown.
 
 use crate::app::App;
 use crate::bd::types::{Bead, Comment, Dependency};
 use crate::model::{status_glyph, status_label};
 use crate::ui::theme;
-use crate::ui::widgets::centered_rect;
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// The copy-id affordance appended to the id line of the Detail modal, and the
+/// The copy-id affordance appended to the id line of the Zoom, and the
 /// gap separating it from the id. Shared by `build_content` (renders the chip)
-/// and `record_modal_hits` (places its click hit-rect) so the two cannot drift.
+/// and `record_zoom_hits` (places its click hit-rect) so the two cannot drift.
 const COPY_CHIP: &str = "[copy]";
 const COPY_CHIP_GAP: &str = "   ";
 
@@ -234,8 +232,7 @@ fn close_line(b: &Bead) -> Option<(String, Color)> {
 
 /// The full content model for a Detail view: the ordered rendered lines plus
 /// the linked-bead rows that are jump targets, and the bead's id (used to place
-/// the `[copy]` chip). Both the passive surfaces (dock/float) and the
-/// interactive modal consume it, so the two surfaces cannot drift.
+/// the `[copy]` chip). The Zoom view consumes it.
 pub(crate) struct DetailContent {
     pub lines: Vec<Line<'static>>,
     /// `(line_index, bead_id)` for each linked-bead row, in render order.
@@ -244,8 +241,7 @@ pub(crate) struct DetailContent {
 }
 
 /// Build the ordered content model for a bead. When `chip` is true a `[copy]`
-/// affordance is appended to the id line — only the modal asks for it (the
-/// dock/float are passive and never show the chip).
+/// affordance is appended to the id line — the Zoom view asks for it.
 fn build_content(b: &Bead, chip: bool) -> DetailContent {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut links: Vec<(usize, String)> = Vec::new();
@@ -350,13 +346,14 @@ fn build_content(b: &Bead, chip: bool) -> DetailContent {
     }
 }
 
+#[cfg(test)]
 pub fn build_lines(b: &Bead) -> Vec<Line<'static>> {
     build_content(b, false).lines
 }
 
 /// The linked-bead ids in render order (Parent ↑, then Blocked by ←, then
 /// Blocks →), the same sequence `build_content` reports as jump targets. The
-/// modal's keyboard focus (`f`/`Enter`) indexes this list. Extracted so the App
+/// zoom's keyboard focus (`f`/`Enter`) indexes this list. Extracted so the App
 /// can reason about focus without re-running the full section build.
 pub fn link_ids(b: &Bead) -> Vec<String> {
     build_content(b, true)
@@ -409,21 +406,11 @@ fn push_comments(lines: &mut Vec<Line<'static>>, comments: &[Comment]) {
     }
 }
 
-fn lines_for(app: &App) -> Vec<Line<'static>> {
-    match app.detail_bead() {
-        Some(b) => build_lines(&b),
-        None => vec![Line::from(Span::styled(
-            "no selection",
-            Style::default().fg(theme::OVERLAY0),
-        ))],
-    }
-}
-
 /// Render a bordered, wrap-scrolling panel of `lines`. Clamps `offset` to the
 /// content height (resetting rows past the end), applies it via `Paragraph`
 /// scroll, and draws a thin right-edge scrollbar only when content overflows.
 /// Returns the inner content rect (its height is the page-step for PgUp/PgDn,
-/// and its origin/width let the modal map linked-bead rows to screen rects).
+/// and its origin/width let the zoom map linked-bead rows to screen rects).
 fn render_scroll_para(
     f: &mut Frame,
     area: Rect,
@@ -480,7 +467,7 @@ fn render_scroll_para(
 /// Cumulative wrapped-row offset of each logical line at `width`: `tops[i]` is
 /// the wrapped row where line `i` begins (its top screen row before scroll).
 /// Shared by the focus ring (`apply_link_focus`) and the click hit-rect mapper
-/// (`record_modal_hits`) so both reason about word-wrap identically.
+/// (`record_zoom_hits`) so both reason about word-wrap identically.
 fn wrapped_tops(lines: &[Line<'_>], width: usize) -> Vec<usize> {
     let mut tops = Vec::with_capacity(lines.len());
     let mut cum = 0usize;
@@ -562,41 +549,15 @@ fn wrapped_rows(text: &str, width: usize) -> usize {
     rows
 }
 
-pub fn render_side(f: &mut Frame, area: Rect, app: &mut App) {
-    app.hits.detail_rect = Some(area);
-    let lines = lines_for(app);
-    render_scroll_para(
-        f,
-        area,
-        lines,
-        " Detail ",
-        Style::default().fg(theme::SURFACE2),
-        &mut app.detail_side_scroll,
-    );
-}
-
-/// The docked Detail rendered floating over a narrow board (no room to split),
-/// still the dock: wheel-hover routes to `detail_rect` / `detail_side_scroll`.
-pub fn render_float(f: &mut Frame, area: Rect, app: &mut App) {
-    let rect = centered_rect(85, 88, area);
-    app.hits.detail_rect = Some(rect);
-    f.render_widget(Clear, rect);
-    let lines = lines_for(app);
-    render_scroll_para(
-        f,
-        rect,
-        lines,
-        " Detail - wheel scrolls ",
-        Style::default().fg(theme::SURFACE2),
-        &mut app.detail_side_scroll,
-    );
-}
-
-pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
-    let rect = centered_rect(85, 88, area);
-    app.hits.modal_rect = Some(rect);
-    // Mask the board behind the modal so scroll text doesn't mix with it.
-    f.render_widget(Clear, rect);
+/// The Zoom view: a bead's rich Detail filling the whole terminal. The shell
+/// (side stack, board, bars) recedes entirely; the zoom draws its own
+/// full-screen frame. The `[copy]` chip, the linked-bead rows (click-to-jump),
+/// and the keyboard focus ring (f/Enter) all work exactly as the old modal did
+/// — only the modal chrome is gone.
+pub fn render_zoom(f: &mut Frame, area: Rect, app: &mut App) {
+    app.hits.zoom_rect = Some(area);
+    // The whole terminal is the zoom surface, so no Clear is needed to mask the
+    // board behind it (there is no board behind it).
     let mut content = match app.detail_bead() {
         Some(b) => build_content(&b, true),
         None => DetailContent {
@@ -608,32 +569,32 @@ pub fn render_modal(f: &mut Frame, area: Rect, app: &mut App) {
             id: String::new(),
         },
     };
-    apply_link_focus(app, &mut content, rect);
+    apply_link_focus(app, &mut content, area);
     let inner = render_scroll_para(
         f,
-        rect,
+        area,
         content.lines.clone(),
-        " Detail - Esc close · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · f focus link · ⏎ jump · c/x/p/s/n/m/e act on bead · click a link ",
+        " Zoom - Esc/z back · j/k ↑/↓ PgUp/PgDn Home/End scroll · y copy · f focus link · ⏎ jump · click a link ",
         Style::default().fg(theme::MAUVE),
-        &mut app.detail_modal_scroll,
+        &mut app.zoom_scroll,
     );
-    app.hits.modal_height = inner.height;
-    record_modal_hits(&mut app.hits, inner, app.detail_modal_scroll, &content);
+    app.hits.zoom_height = inner.height;
+    record_zoom_hits(&mut app.hits, inner, app.zoom_scroll, &content);
 }
 
-/// Apply the keyboard focus ring to the modal content: drop a stale focus index
+/// Apply the keyboard focus ring to the zoom content: drop a stale focus index
 /// if the shown bead's links no longer reach it, otherwise restyle the focused
-/// linked-bead row with a `▶` marker + bg highlight and shift the modal scroll
+/// linked-bead row with a `▶` marker + bg highlight and shift the zoom scroll
 /// so the focused row stays on screen. Runs at render time (after the pure
 /// `build_content`), so the section model stays free of focus state.
 fn apply_link_focus(app: &mut App, content: &mut DetailContent, rect: Rect) {
     if app
-        .detail_link_focus
+        .zoom_link_focus
         .is_some_and(|i| i >= content.links.len())
     {
-        app.detail_link_focus = None;
+        app.zoom_link_focus = None;
     }
-    let Some(focus) = app.detail_link_focus else {
+    let Some(focus) = app.zoom_link_focus else {
         return;
     };
     let Some(&(line_idx, _)) = content.links.get(focus) else {
@@ -645,7 +606,7 @@ fn apply_link_focus(app: &mut App, content: &mut DetailContent, rect: Rect) {
         return;
     }
     // Cumulative wrapped-row top of each logical line; shared with
-    // `record_modal_hits` so the focus ring and the click hit-rects agree on
+    // `record_zoom_hits` so the focus ring and the click hit-rects agree on
     // where word-wrap puts each row.
     let tops = wrapped_tops(&content.lines, inner_w);
     let top_of_focused = *tops.get(line_idx).unwrap_or(&0);
@@ -658,10 +619,10 @@ fn apply_link_focus(app: &mut App, content: &mut DetailContent, rect: Rect) {
     // Bring the focused row into view: if it sits above the viewport, snap the
     // scroll to its top; if below, push scroll so its bottom meets the viewport
     // bottom. render_scroll_para clamps any overshoot.
-    if top_of_focused < app.detail_modal_scroll {
-        app.detail_modal_scroll = top_of_focused;
-    } else if top_of_focused + rows_focused > app.detail_modal_scroll + inner_h {
-        app.detail_modal_scroll = top_of_focused + rows_focused - inner_h;
+    if top_of_focused < app.zoom_scroll {
+        app.zoom_scroll = top_of_focused;
+    } else if top_of_focused + rows_focused > app.zoom_scroll + inner_h {
+        app.zoom_scroll = top_of_focused + rows_focused - inner_h;
     }
     if let Some(line) = content.lines.get_mut(line_idx) {
         highlight_focused_line(line);
@@ -695,14 +656,9 @@ fn highlight_focused_line(line: &mut Line<'static>) {
 /// accounting for word-wrap and the scroll offset, and record it on `hits` for
 /// click hit-testing. Also record the `[copy]` chip rect, but only while the id
 /// line is on screen (scroll offset 0); once scrolled past, the chip is gone.
-fn record_modal_hits(
-    hits: &mut crate::app::Hits,
-    inner: Rect,
-    off: usize,
-    content: &DetailContent,
-) {
-    hits.detail_links.clear();
-    hits.detail_copy = None;
+fn record_zoom_hits(hits: &mut crate::app::Hits, inner: Rect, off: usize, content: &DetailContent) {
+    hits.zoom_links.clear();
+    hits.zoom_copy = None;
     let width = inner.width as usize;
     if width < 1 || inner.height < 1 {
         return;
@@ -724,7 +680,7 @@ fn record_modal_hits(
             continue;
         }
         let visible_rows = (rows as isize).min(height - screen_row).max(1) as u16;
-        hits.detail_links.push((
+        hits.zoom_links.push((
             id.clone(),
             Rect::new(
                 inner.x,
@@ -742,7 +698,7 @@ fn record_modal_hits(
         let gap = COPY_CHIP_GAP.chars().count() as u16;
         let cx = inner.x.saturating_add(id_w).saturating_add(gap);
         if cx.saturating_add(chip_w) <= inner.x.saturating_add(inner.width) {
-            hits.detail_copy = Some(Rect::new(cx, inner.y, chip_w, 1));
+            hits.zoom_copy = Some(Rect::new(cx, inner.y, chip_w, 1));
         }
     }
 }

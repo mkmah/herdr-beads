@@ -21,7 +21,7 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("j/k", "move"),
             ("h/l", "columns"),
             ("Shift+K", "back to list"),
-            ("Enter", "detail"),
+            ("z", "zoom"),
             ("c", "claim"),
             ("?", "help"),
         ],
@@ -29,7 +29,7 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Tab", "focus"),
             ("j/k", "move"),
             ("Shift+K", "kanban"),
-            ("Enter", "detail"),
+            ("z", "zoom"),
             ("c", "claim"),
             ("a", "new"),
             ("/", "filter"),
@@ -40,14 +40,14 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("j/k", "move"),
             ("h/l", "fold"),
             ("Space/L", "launch"),
-            ("Enter", "detail"),
+            ("z", "zoom"),
             ("C", "done/blocked"),
             ("?", "help"),
         ],
         Surface::Maps => vec![
             ("Tab", "focus"),
             ("j/k", "move"),
-            ("Enter", "detail"),
+            ("z", "zoom"),
             ("/", "filter"),
             ("?", "help"),
         ],
@@ -62,14 +62,13 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("Shift+K", "board: toggle list ⇄ kanban"),
         ("1-9", "jump to status group N (Board only)"),
         ("[ ]", "jump to prev / next status group (Board only)"),
-        ("Enter", "open detail"),
-        ("f / ⏎", "detail modal: focus next linked bead / jump to it"),
+        ("z / Enter", "zoom a bead's full Detail (z / Esc back)"),
+        ("f / ⏎", "zoom: focus next linked bead / jump to it"),
         ("Space / L", "frontier: open the launch picker"),
         (
             "Enter · Ctrl+Enter",
             "in the launch picker: launch focused / keep the board (Esc cancels)",
         ),
-        ("d", "toggle detail pane / modal"),
         ("c", "claim (in_progress + assign you)"),
         ("x", "close (prompts for reason)"),
         ("p", "set priority (0-4)"),
@@ -81,11 +80,13 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ),
         ("e", "edit selected bead (reopens the form)"),
         ("s", "set status (then pick 1-9)"),
-        ("(in Detail modal)", "c/x/p/s/n/m/e act on the shown bead"),
         ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
-        ("C", "toggle closed (Board · Frontier: local done/blocked section)"),
+        (
+            "C",
+            "toggle closed (Board · Frontier: local done/blocked section)",
+        ),
         ("r", "refresh from bd"),
         ("f", "zoom pane fullscreen (toggle)"),
         ("? ", "this help"),
@@ -104,18 +105,18 @@ pub(crate) fn hit(r: &Rect, col: u16, row: u16) -> bool {
 pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
     match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if app.detail_modal {
-                // The Detail modal owns the screen: clicks on the board behind
-                // it are swallowed, but its own interactive bits respond — the
-                // [copy] chip and the linked-bead rows (Parent / Blocked by /
+            if app.zoom.is_some() {
+                // The Zoom view owns the screen: clicks on the board behind it
+                // are swallowed, but its own interactive bits respond — the
+                // `[copy]` chip and the linked-bead rows (Parent / Blocked by /
                 // Blocks).
-                if let Some(r) = app.hits.detail_copy {
+                if let Some(r) = app.hits.zoom_copy {
                     if hit(&r, ev.column, ev.row) {
                         app.copy_detail_id();
                         return;
                     }
                 }
-                for (id, r) in app.hits.detail_links.clone() {
+                for (id, r) in app.hits.zoom_links.clone() {
                     if hit(&r, ev.column, ev.row) {
                         app.jump_to_link(id);
                         return;
@@ -269,33 +270,29 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // 1e) Detail modal: while open it owns the nav keys — j/k, ↑/↓, PgUp/PgDn,
-    // Home/End scroll it, Esc closes it, q quits, y/[copy] copy the id, f cycles
-    // keyboard focus among the linked beads (Parent / Blocked by / Blocks), and
-    // Enter jumps to the focused link (or engages focus on the first link if
-    // none is focused yet). The action keys c/x/p/s/n/m/e act on the shown bead
-    // (eeo.8): each opens its sub-overlay (input prompt / status picker / edit
-    // form) which stacks above the modal, and whose Esc returns to the still-open
-    // modal. Only the modal's own Esc closes it. Every other board-scoped key
-    // (h/l, 1-9, [], K/Tab, v, o, g, F, /, r, a, d, ...) falls through inert so
-    // the board never moves behind the modal. The keyboard scheme is chosen in
-    // herdr-beads-eeo.10: f/Enter are US18-safe (Tab/K are banned) and
-    // collision-free with the eeo.8 action keys. Scroll keys (or f) clear the
-    // focus ring without closing.
-    if app.detail_modal {
+    // 1e) Zoom: the full-screen Detail owns the screen. z/Esc return to the
+    // board; j/k ↑/↓ PgUp/PgDn Home/End scroll it, q quits, y copies the shown
+    // id, f cycles keyboard focus among the linked beads (Parent / Blocked by /
+    // Blocks), and Enter jumps to the focused link (or engages focus on the
+    // first link if none is focused yet). The old modal's action keys
+    // (c/x/p/s/n/m/e) and the `d` toggle/dock are gone — bead actions land in
+    // herdr-beads-yqn.3.3 via the doors. Every other board-scoped key falls
+    // through inert so the board never moves behind the zoom.
+    if app.zoom.is_some() {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
-            KeyCode::Esc => app.close_detail(),
-            KeyCode::Char('j') | KeyCode::Down => app.scroll_modal(1),
-            KeyCode::Char('k') | KeyCode::Up => app.scroll_modal(-1),
-            KeyCode::PageDown => app.scroll_modal_pg(1),
-            KeyCode::PageUp => app.scroll_modal_pg(-1),
-            KeyCode::Home => app.scroll_modal_top(),
-            KeyCode::End => app.scroll_modal_end(),
+            KeyCode::Esc => app.close_zoom(),
+            KeyCode::Char('z') => app.close_zoom(),
+            KeyCode::Char('j') | KeyCode::Down => app.scroll_zoom(1),
+            KeyCode::Char('k') | KeyCode::Up => app.scroll_zoom(-1),
+            KeyCode::PageDown => app.scroll_zoom_pg(1),
+            KeyCode::PageUp => app.scroll_zoom_pg(-1),
+            KeyCode::Home => app.scroll_zoom_top(),
+            KeyCode::End => app.scroll_zoom_end(),
             KeyCode::Char('y') => app.copy_detail_id(),
             KeyCode::Char('f') => app.focus_next_link(),
             KeyCode::Enter => {
-                if app.detail_link_focus.is_some() {
+                if app.zoom_link_focus.is_some() {
                     app.activate_focused_link();
                 } else {
                     // Engage focus on the first link so a double-Enter jumps to
@@ -303,18 +300,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                     app.focus_next_link();
                 }
             }
-            // ---- action keys (eeo.8): act on the shown bead, keep modal open ----
-            KeyCode::Char('c') => app.claim_selected(),
-            KeyCode::Char('x') => app.open_bead_input(InputKind::CloseReason),
-            KeyCode::Char('p') => app.open_bead_input(InputKind::Priority),
-            KeyCode::Char('n') => app.open_bead_input(InputKind::Note),
-            KeyCode::Char('m') => app.open_bead_input(InputKind::Comment),
-            KeyCode::Char('s') => {
-                if app.selected.is_some() {
-                    app.status_pick = true;
-                }
-            }
-            KeyCode::Char('e') => app.open_edit_form(),
             _ => {}
         }
         return;
@@ -340,11 +325,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Esc => {
             // Esc never quits (use q) - it only backs out of a layer.
-            // (The Detail modal's Esc is handled by the modal branch above.)
+            // (The Zoom view's Esc is handled by the zoom branch above.)
             if !app.filter.is_empty() {
                 app.clear_filter();
-            } else if app.show_detail {
-                app.show_detail = false;
             }
         }
         KeyCode::Char('?') => app.show_help = true,
@@ -369,10 +352,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 // Enter on the side stack drops into that context's main view.
                 app.set_focus(Focus::Main);
             } else {
-                app.open_detail();
+                // Enter on a selected bead zooms its full Detail.
+                app.open_zoom();
             }
         }
-        KeyCode::Char('d') => app.toggle_detail(),
+        KeyCode::Char('z') => app.open_zoom(),
 
         // Shift+K toggles the Board display mode (List ⇄ Kanban).
         KeyCode::Char('K') => app.toggle_display(),
@@ -463,7 +447,10 @@ mod tests {
         a.display = DisplayMode::Kanban;
         let keys = key_labels(&a);
         assert!(keys.contains(&"h/l"), "kanban has a horizontal axis");
-        assert!(keys.contains(&"Shift+K"), "still lists the way back to list");
+        assert!(
+            keys.contains(&"Shift+K"),
+            "still lists the way back to list"
+        );
         assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
         assert!((5..=8).contains(&footer_hints(&a).len()));
     }
@@ -486,7 +473,7 @@ mod tests {
         let mut a = app();
         a.context = Context::Maps;
         let keys = key_labels(&a);
-        assert!(keys.contains(&"Enter") && keys.contains(&"/"));
+        assert!(keys.contains(&"z") && keys.contains(&"/"));
         assert!(!keys.contains(&"Shift+K"), "no board display modes");
         assert!(!keys.contains(&"Space/L"), "no launch in the map index");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in maps");
@@ -534,7 +521,10 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("Space/L"), "frontier footer shows launch");
-        assert!(text.contains("done/blocked"), "frontier footer shows its key");
+        assert!(
+            text.contains("done/blocked"),
+            "frontier footer shows its key"
+        );
         assert!(
             !text.contains("Shift+K"),
             "inert board keys are omitted, not greyed"

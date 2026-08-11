@@ -144,10 +144,22 @@ mod tests {
 
     #[test]
     fn surface_is_the_active_context_plus_the_board_display_mode() {
-        assert_eq!(Surface::board(Context::Board, DisplayMode::List), Surface::BoardList);
-        assert_eq!(Surface::board(Context::Board, DisplayMode::Kanban), Surface::BoardKanban);
-        assert_eq!(Surface::board(Context::Frontier, DisplayMode::Kanban), Surface::Frontier);
-        assert_eq!(Surface::board(Context::Maps, DisplayMode::List), Surface::Maps);
+        assert_eq!(
+            Surface::board(Context::Board, DisplayMode::List),
+            Surface::BoardList
+        );
+        assert_eq!(
+            Surface::board(Context::Board, DisplayMode::Kanban),
+            Surface::BoardKanban
+        );
+        assert_eq!(
+            Surface::board(Context::Frontier, DisplayMode::Kanban),
+            Surface::Frontier
+        );
+        assert_eq!(
+            Surface::board(Context::Maps, DisplayMode::List),
+            Surface::Maps
+        );
     }
 
     #[test]

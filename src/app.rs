@@ -38,21 +38,17 @@ pub struct Hits {
     /// The launch picker's agent dropdown options (agent, rect); shown when the
     /// picker's agent popover is open.
     pub agent_options: Vec<(usize, Rect)>,
-    /// The side-dock Detail panel's rect (in the wide split layout); used to
-    /// route the mouse wheel to the dock instead of the board when hovered.
-    pub detail_rect: Option<Rect>,
-    /// The Detail modal's rect (when open); used to route the wheel and to
-    /// size the modal (~85 x 88% of the terminal).
-    pub modal_rect: Option<Rect>,
-    /// The Detail modal's inner content height; the page-step for PgUp/PgDn.
-    pub modal_height: u16,
-    /// The `[copy]` chip beside the id in the Detail modal; clicking it copies
+    /// The Zoom view's full-screen rect; the whole terminal when zoomed.
+    pub zoom_rect: Option<Rect>,
+    /// The Zoom view's inner content height; the page-step for PgUp/PgDn.
+    pub zoom_height: u16,
+    /// The `[copy]` chip beside the id in the Zoom view; clicking it copies
     /// the shown bead's id via the existing clipboard shim.
-    pub detail_copy: Option<Rect>,
+    pub zoom_copy: Option<Rect>,
     /// Each linked-bead row (Parent ↑ / Blocked by ← / Blocks →) rendered in
-    /// the Detail modal, with the bead id it jumps to. Recorded during render
-    /// so Enter/click can target them (see app::jump_to_link).
-    pub detail_links: Vec<(String, Rect)>,
+    /// the Zoom view, with the bead id it jumps to. Recorded during render so
+    /// Enter/click can target them (see app::jump_to_link).
+    pub zoom_links: Vec<(String, Rect)>,
     /// The side stack's rect (when it rendered at all); used to route the
     /// mouse wheel to the stack when hovered.
     pub side_rect: Option<Rect>,
@@ -66,12 +62,11 @@ impl Hits {
         self.surface_chips.clear();
         self.agent_popover_toggle = None;
         self.agent_options.clear();
-        self.detail_rect = None;
-        self.modal_rect = None;
-        self.modal_height = 0;
+        self.zoom_rect = None;
+        self.zoom_height = 0;
         self.side_rect = None;
-        self.detail_copy = None;
-        self.detail_links.clear();
+        self.zoom_copy = None;
+        self.zoom_links.clear();
     }
 }
 
@@ -110,22 +105,24 @@ pub struct App {
     pub frontier_collapsed: HashSet<String>,
     pub frontier_show_done: bool,
     pub filter: String,
-    pub show_detail: bool,
-    pub detail_modal: bool,
+    /// The zoomed bead's id; `Some` while the full-screen Detail (Zoom) is
+    /// open. Zoom is the only place a bead's rich detail is shown — the old
+    /// Detail modal and side-dock pane are gone. `z`/Enter opens it on the
+    /// selected bead; `z`/Esc returns to the board.
+    pub zoom: Option<String>,
     pub detail_cache: HashMap<String, Bead>,
-    /// Scroll offsets for the Detail surfaces: the modal (j/k/↑↓/PgUp/PgDn/
-    /// Home/End/wheel) and the dock (wheel only). The row offset into the
-    /// wrapped content is clamped against the rendered height per surface.
-    pub detail_modal_scroll: usize,
-    pub detail_side_scroll: usize,
-    /// The bead id the scroll offsets currently apply to; changing the
-    /// selection resets both offsets (scroll is per open, not remembered).
-    detail_scroll_id: Option<String>,
-    /// Keyboard focus index into the modal's linked-bead rows (Parent ↑ /
+    /// Scroll offset for the Zoom view (j/k/↑↓/PgUp/PgDn/Home/End/wheel). The
+    /// row offset into the wrapped content is clamped against the rendered
+    /// height each draw.
+    pub zoom_scroll: usize,
+    /// The bead id the zoom scroll offset currently applies to; changing the
+    /// zoomed bead resets the offset (scroll is per open, not remembered).
+    zoom_scroll_id: Option<String>,
+    /// Keyboard focus index into the Zoom view's linked-bead rows (Parent ↑ /
     /// Blocked by ← / Blocks →). `f` cycles it, `Enter` jumps to the focused
     /// row, scroll/Esc clears it. None = no keyboard link focus (click still
     /// works). See herdr-beads-eeo.10 for the scheme rationale.
-    pub detail_link_focus: Option<usize>,
+    pub zoom_link_focus: Option<usize>,
     pub input: Option<Input>,
     pub create_form: Option<CreateForm>,
     /// The Frontier launch picker (open when a launch is in flight). It is a
@@ -168,13 +165,11 @@ impl App {
             frontier_collapsed: HashSet::new(),
             frontier_show_done: false,
             filter: String::new(),
-            show_detail: mode == Mode::Popup,
-            detail_modal: false,
+            zoom: None,
             detail_cache: HashMap::new(),
-            detail_modal_scroll: 0,
-            detail_side_scroll: 0,
-            detail_scroll_id: None,
-            detail_link_focus: None,
+            zoom_scroll: 0,
+            zoom_scroll_id: None,
+            zoom_link_focus: None,
             input: None,
             create_form: None,
             launch_picker: None,
@@ -210,9 +205,9 @@ impl App {
         }
         self.blocked = bd::blocked_ids(self.scope).unwrap_or_default();
         self.detail_cache.clear();
-        // detail_scroll_id is deliberately NOT reset here. refresh_detail already
+        // zoom_scroll_id is deliberately NOT reset here. refresh_detail already
         // resets scroll+focus when the selection actually changes (selected !=
-        // detail_scroll_id); keeping the id lets a modal action that reloads the
+        // zoom_scroll_id); keeping the id lets a mutation that reloads the
         // SAME bead (claim/priority/status) preserve the user's scroll position
         // (US16), while a selection move still resets as expected.
         self.ensure_selected();
@@ -370,7 +365,7 @@ impl App {
         self.beads.iter().find(|b| &b.id == id)
     }
 
-    /// The bead to show in the detail pane, enriched by `bd show` when cached.
+    /// The bead shown in the Zoom view, enriched by `bd show` when cached.
     pub fn detail_bead(&self) -> Option<Bead> {
         let id = self.selected.as_ref()?;
         self.detail_cache
@@ -380,16 +375,15 @@ impl App {
     }
 
     fn refresh_detail(&mut self) {
-        if !(self.show_detail || self.detail_modal) {
+        if self.zoom.is_none() {
             return;
         }
         // Scroll is per-open, not remembered per bead: a new selection (or a
-        // reload of the same one) restarts both surfaces at the top.
-        if self.selected.as_ref() != self.detail_scroll_id.as_ref() {
-            self.detail_scroll_id = self.selected.clone();
-            self.detail_modal_scroll = 0;
-            self.detail_side_scroll = 0;
-            self.detail_link_focus = None;
+        // reload of the same one) restarts the zoom at the top.
+        if self.selected.as_ref() != self.zoom_scroll_id.as_ref() {
+            self.zoom_scroll_id = self.selected.clone();
+            self.zoom_scroll = 0;
+            self.zoom_link_focus = None;
         }
         if let Some(id) = self.selected.clone() {
             if !self.detail_cache.contains_key(&id) {
@@ -817,18 +811,6 @@ impl App {
         }
     }
 
-    /// Open a text-prompt overlay for the shown bead (the modal's action keys
-    /// x/p/n/m). The `kind` constructor receives the bead id; the prompt stacks
-    /// over the modal and its Esc returns to it (eeo.8).
-    pub(crate) fn open_bead_input<F>(&mut self, kind: F)
-    where
-        F: FnOnce(String) -> InputKind,
-    {
-        if let Some(id) = self.selected.clone() {
-            self.open_input(kind(id));
-        }
-    }
-
     pub fn open_input(&mut self, kind: InputKind) {
         let title = match &kind {
             InputKind::Filter => "Filter".into(),
@@ -987,62 +969,55 @@ impl App {
         self.refresh_detail();
     }
 
-    pub fn open_detail(&mut self) {
-        self.detail_modal = true;
-        self.detail_modal_scroll = 0;
-        self.detail_link_focus = None;
-        self.refresh_detail();
-    }
-
-    pub fn toggle_detail(&mut self) {
-        if self.context == Context::Board && self.display == DisplayMode::Kanban {
-            self.detail_modal = !self.detail_modal;
-            if self.detail_modal {
-                self.detail_modal_scroll = 0;
-            }
-        } else {
-            self.show_detail = !self.show_detail;
+    /// Open the Zoom view on the selected bead (no-op with no selection): the
+    /// full-screen Detail. Scroll restarts at the top per open.
+    pub fn open_zoom(&mut self) {
+        if self.selected.is_none() {
+            return;
         }
+        self.zoom = self.selected.clone();
+        self.zoom_scroll = 0;
+        self.zoom_link_focus = None;
         self.refresh_detail();
     }
 
-    // ---------------------------------------------------------- detail scroll
+    // ---------------------------------------------------------- zoom scroll
 
-    /// Close the Detail modal, resetting its scroll. The board selection was
-    /// never moved by the modal, so closing always lands back where it was.
-    pub fn close_detail(&mut self) {
-        self.detail_modal = false;
-        self.detail_modal_scroll = 0;
-        self.detail_link_focus = None;
+    /// Close the Zoom view, restoring the board. The board selection was never
+    /// moved by zoom, so closing always lands back where the user was.
+    pub fn close_zoom(&mut self) {
+        self.zoom = None;
+        self.zoom_scroll = 0;
+        self.zoom_link_focus = None;
     }
 
-    /// Step the modal's scroll by whole wrapped rows (`delta`), clamped against
+    /// Step the zoom's scroll by whole wrapped rows (`delta`), clamped against
     /// the rendered height when next drawn. Scrolling exits keyboard link-focus
     /// mode (the user left link navigation).
-    pub fn scroll_modal(&mut self, delta: isize) {
-        self.detail_modal_scroll = self.detail_modal_scroll.saturating_add_signed(delta);
-        self.detail_link_focus = None;
+    pub fn scroll_zoom(&mut self, delta: isize) {
+        self.zoom_scroll = self.zoom_scroll.saturating_add_signed(delta);
+        self.zoom_link_focus = None;
     }
 
-    /// Page the modal's scroll up/down by the rendered inner height.
-    pub fn scroll_modal_pg(&mut self, dir: i32) {
-        let page = if self.hits.modal_height > 0 {
-            self.hits.modal_height as isize
+    /// Page the zoom's scroll up/down by the rendered inner height.
+    pub fn scroll_zoom_pg(&mut self, dir: i32) {
+        let page = if self.hits.zoom_height > 0 {
+            self.hits.zoom_height as isize
         } else {
-            12 // default page before the modal has drawn once
+            12 // default page before the zoom has drawn once
         };
-        self.scroll_modal(dir as isize * page);
+        self.scroll_zoom(dir as isize * page);
     }
 
-    pub fn scroll_modal_top(&mut self) {
-        self.detail_modal_scroll = 0;
-        self.detail_link_focus = None;
+    pub fn scroll_zoom_top(&mut self) {
+        self.zoom_scroll = 0;
+        self.zoom_link_focus = None;
     }
 
     /// Jump to the bottom; the exact max is clamped in render.
-    pub fn scroll_modal_end(&mut self) {
-        self.detail_modal_scroll = usize::MAX;
-        self.detail_link_focus = None;
+    pub fn scroll_zoom_end(&mut self) {
+        self.zoom_scroll = usize::MAX;
+        self.zoom_link_focus = None;
     }
 
     // -------------------------------------------------------- detail interact
@@ -1059,15 +1034,16 @@ impl App {
         }
     }
 
-    /// Click a linked bead: move the board selection onto it. The Detail modal
-    /// is left open (it is never closed by `select`), and `select` drives
-    /// `refresh_detail`, so the next draw reopens the Detail on this bead.
+    /// Click a linked bead: move the board selection onto it. The Zoom view
+    /// stays open (it is never closed by `select`), and `select` drives
+    /// `refresh_detail`, so the next draw re-zooms on this bead.
     pub fn jump_to_link(&mut self, id: String) {
-        self.detail_link_focus = None;
+        self.zoom_link_focus = None;
+        self.zoom = Some(id.clone());
         self.select(id);
     }
 
-    /// Cycle keyboard focus forward through the modal's linked-bead rows
+    /// Cycle keyboard focus forward through the zoom's linked-bead rows
     /// (engages at the first row if none is focused; wraps at the end). No-op
     /// when the shown bead has no links. The focused row is brought into view
     /// by the next render.
@@ -1079,30 +1055,30 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let next = match self.detail_link_focus {
+        let next = match self.zoom_link_focus {
             None => 0,
             Some(i) => (i + 1) % ids.len(),
         };
-        self.detail_link_focus = Some(next);
+        self.zoom_link_focus = Some(next);
     }
 
     /// Jump to the keyboard-focused linked bead (the `Enter` action). Returns
     /// true when a jump happened, false when nothing was focused. Always clears
     /// focus afterward.
     pub fn activate_focused_link(&mut self) -> bool {
-        let (id, idx) = match self.detail_link_focus {
+        let (id, idx) = match self.zoom_link_focus {
             Some(i) => (self.detail_bead(), i),
             None => return false,
         };
         let Some(b) = id else {
-            self.detail_link_focus = None;
+            self.zoom_link_focus = None;
             return false;
         };
         let ids = crate::views::detail::link_ids(&b);
         let target = match ids.get(idx) {
             Some(t) => t.clone(),
             None => {
-                self.detail_link_focus = None;
+                self.zoom_link_focus = None;
                 return false;
             }
         };
@@ -1110,24 +1086,12 @@ impl App {
         true
     }
 
-    /// Route a mouse-wheel event: scroll the modal while it is open, the
-    /// hovered Detail dock when the dock is split beside (or floated over) the
-    /// board, and otherwise the board selection.
-    pub fn wheel_detail(&mut self, delta: i32, col: u16, row: u16) {
-        if self.detail_modal {
-            self.scroll_modal(delta as isize);
-            return;
-        }
-        let over_dock = self.show_detail
-            && !(self.context == Context::Board && self.display == DisplayMode::Kanban)
-            && self
-                .hits
-                .detail_rect
-                .is_some_and(|r| crate::keys::hit(&r, col, row));
-        if over_dock {
-            self.detail_side_scroll = self
-                .detail_side_scroll
-                .saturating_add_signed(delta as isize);
+    /// Route a mouse-wheel event: scroll the Zoom view while it is open, and
+    /// otherwise the board selection. The old dock/modal surfaces are gone, so
+    /// the wheel never has another target while zoomed.
+    pub fn wheel_detail(&mut self, delta: i32, _col: u16, _row: u16) {
+        if self.zoom.is_some() {
+            self.scroll_zoom(delta as isize);
             return;
         }
         self.nav_vert(delta);
@@ -1534,11 +1498,11 @@ mod tests {
         assert!(app.launch_picker.is_some());
     }
 
-    // ---- detail modal: scroll, inert board keys, wheel ---------------------
+    // ---- zoom: scroll, inert board keys, wheel ------------------------------
 
     use ratatui::crossterm::event::KeyCode;
 
-    /// A Popup-mode app with a selected bead whose Detail is open. The bead is
+    /// A Popup-mode app with a selected bead whose Zoom is open. The bead is
     /// pre-cached so no test shells out to `bd show`.
     fn detail_app() -> App {
         let mut app = App::base(Mode::Popup, Scope::Repo);
@@ -1546,7 +1510,7 @@ mod tests {
         app.beads = vec![b.clone()];
         app.selected = Some("open-1".into());
         app.detail_cache.insert("open-1".into(), b);
-        app.open_detail();
+        app.open_zoom();
         app
     }
 
@@ -1555,51 +1519,118 @@ mod tests {
         ratatui::crossterm::event::KeyEvent::new(c, KeyModifiers::NONE)
     }
 
+    // ---- zoom in/out state transitions --------------------------------------
+
     #[test]
-    fn detail_modal_scroll_keys_move_and_esc_closes() {
+    fn z_zooms_the_selected_bead_full_screen() {
         use crate::keys::handle_key;
-        let mut app = detail_app();
-        assert!(app.detail_modal);
-        handle_key(&mut app, key(KeyCode::Char('j')));
-        assert_eq!(app.detail_modal_scroll, 1);
-        handle_key(&mut app, key(KeyCode::Down));
-        assert_eq!(app.detail_modal_scroll, 2);
-        handle_key(&mut app, key(KeyCode::Char('k')));
-        assert_eq!(app.detail_modal_scroll, 1);
-        handle_key(&mut app, key(KeyCode::Up));
-        assert_eq!(app.detail_modal_scroll, 0);
-        // j clamps at zero and never goes negative.
-        handle_key(&mut app, key(KeyCode::Char('k')));
-        assert_eq!(app.detail_modal_scroll, 0);
-
-        handle_key(&mut app, key(KeyCode::Home));
-        assert_eq!(app.detail_modal_scroll, 0);
-        handle_key(&mut app, key(KeyCode::End));
-        assert_eq!(
-            app.detail_modal_scroll,
-            usize::MAX,
-            "End is clamped in render"
-        );
-        handle_key(&mut app, key(KeyCode::Home));
-        assert_eq!(app.detail_modal_scroll, 0);
-
-        // Page keys move by the last rendered modal height (default 12 rows
-        // before the modal has drawn once).
-        handle_key(&mut app, key(KeyCode::PageDown));
-        assert_eq!(app.detail_modal_scroll, 12);
-        handle_key(&mut app, key(KeyCode::PageUp));
-        assert_eq!(app.detail_modal_scroll, 0);
-
-        // Esc closes the modal and never moves the board selection.
-        let sel = app.selected.clone();
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(!app.detail_modal);
-        assert_eq!(app.selected, sel);
-        assert_eq!(app.detail_modal_scroll, 0);
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open"), bead("b", "open")];
+        app.selected = Some("a".into());
+        assert!(app.zoom.is_none(), "starts unzoomed");
+        handle_key(&mut app, key(KeyCode::Char('z')));
+        assert_eq!(app.zoom.as_deref(), Some("a"), "z zooms the selected bead");
     }
 
     #[test]
-    fn board_scoped_keys_are_inert_while_the_modal_is_open() {
+    fn enter_zooms_the_selected_bead_from_the_main_view() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.selected = Some("a".into());
+        app.set_focus(Focus::Main);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.zoom.as_deref(), Some("a"), "Enter zooms the selection");
+        // Enter on the side stack still drops into the main view instead.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.set_focus(Focus::Side);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.zoom.is_none(), "side-stack Enter must not zoom");
+        assert_eq!(app.focus, Focus::Main);
+    }
+
+    #[test]
+    fn z_does_not_zoom_without_a_selection() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![]; // empty board -> no selection
+        handle_key(&mut app, key(KeyCode::Char('z')));
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.zoom.is_none(), "no selection -> z/Enter must not zoom");
+    }
+
+    #[test]
+    fn z_or_esc_closes_zoom_and_restores_the_board() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.context = Context::Frontier; // board state that must survive zoom
+        app.beads = vec![bead("a", "open"), bead("b", "open")];
+        app.selected = Some("a".into());
+        app.open_zoom();
+        assert!(app.zoom.is_some());
+
+        // Esc closes and never moves the board selection.
+        let sel = app.selected.clone();
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.zoom.is_none(), "Esc closes the zoom");
+        assert_eq!(app.selected, sel, "selection restored");
+        assert_eq!(app.context, Context::Frontier, "context restored");
+        assert_eq!(app.zoom_scroll, 0, "zoom scroll reset for next open");
+
+        // z also closes, returning to the same board state.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open"), bead("b", "open")];
+        app.selected = Some("b".into());
+        app.open_zoom();
+        handle_key(&mut app, key(KeyCode::Char('z')));
+        assert!(app.zoom.is_none(), "z closes the zoom");
+        assert_eq!(app.selected.as_deref(), Some("b"));
+    }
+
+    // ---- zoom scroll keys ---------------------------------------------------
+
+    #[test]
+    fn zoom_scroll_keys_move_and_z_or_esc_closes() {
+        use crate::keys::handle_key;
+        let mut app = detail_app();
+        assert!(app.zoom.is_some());
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.zoom_scroll, 1);
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.zoom_scroll, 2);
+        handle_key(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.zoom_scroll, 1);
+        handle_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.zoom_scroll, 0);
+        // k clamps at zero and never goes negative.
+        handle_key(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.zoom_scroll, 0);
+
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.zoom_scroll, 0);
+        handle_key(&mut app, key(KeyCode::End));
+        assert_eq!(app.zoom_scroll, usize::MAX, "End is clamped in render");
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.zoom_scroll, 0);
+
+        // Page keys move by the last rendered zoom height (default 12 rows
+        // before the zoom has drawn once).
+        handle_key(&mut app, key(KeyCode::PageDown));
+        assert_eq!(app.zoom_scroll, 12);
+        handle_key(&mut app, key(KeyCode::PageUp));
+        assert_eq!(app.zoom_scroll, 0);
+
+        // Esc closes the zoom and never moves the board selection.
+        let sel = app.selected.clone();
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.zoom.is_none());
+        assert_eq!(app.selected, sel);
+        assert_eq!(app.zoom_scroll, 0);
+    }
+
+    #[test]
+    fn board_scoped_keys_are_inert_while_the_zoom_is_open() {
         use crate::keys::handle_key;
         let mut app = App::base(Mode::Popup, Scope::Repo);
         let mut a = bead("a", "open");
@@ -1607,7 +1638,7 @@ mod tests {
         let b = bead("b", "in_progress");
         app.beads = vec![a, b];
         app.selected = Some("a".into());
-        app.open_detail();
+        app.open_zoom();
         let before_context = app.context;
         let before_display = app.display;
         let before_focus = app.focus;
@@ -1615,74 +1646,71 @@ mod tests {
         let before_filter = app.filter.clone();
         let before_collapsed = app.collapsed.clone();
 
-        // The board-scoped keys that stay inert while the modal owns the screen.
-        // The action keys (c/x/p/s/n/m/e) are intentionally absent: they act on
-        // the shown bead instead (eeo.8) and are covered by their own tests.
+        // The board-scoped keys AND the old modal action keys (c/x/p/s/n/m/e)
+        // all fall through inert while the zoom owns the screen — the old
+        // per-key dispatches are gone (herdr-beads-yqn.3.3 restores them via
+        // the doors). `d`, the Detail toggle, is deleted entirely.
         for c in [
-            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'G', 'K',
+            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'G', 'K', 'c',
+            'x', 'p', 's', 'n', 'm', 'e',
         ] {
             handle_key(&mut app, key(KeyCode::Char(c)));
         }
         handle_key(&mut app, key(KeyCode::Tab));
 
-        assert!(app.detail_modal, "modal stays open under board keys");
+        assert!(app.zoom.is_some(), "zoom stays open under board keys");
         assert_eq!(app.selected, before_selected, "board selection untouched");
         assert_eq!(app.context, before_context);
         assert_eq!(app.display, before_display);
         assert_eq!(app.focus, before_focus);
         assert_eq!(app.filter, before_filter, "board filter untouched");
         assert_eq!(app.collapsed, before_collapsed);
-        assert!(app.create_form.is_none(), "a must not open a form");
+        assert!(app.create_form.is_none(), "a/e must not open a form");
         assert!(!app.status_pick, "no inert key arms the status picker");
         assert!(!app.should_quit, "q-quit stays out of the inert set");
         assert!(!app.show_closed);
 
-        // q still quits from inside the modal.
+        // q still quits from inside the zoom.
         handle_key(&mut app, key(KeyCode::Char('q')));
         assert!(app.should_quit);
     }
 
     #[test]
-    fn selecting_another_bead_resets_both_detail_scrolls() {
+    fn selecting_another_bead_resets_the_zoom_scroll() {
         let mut app = App::base(Mode::Popup, Scope::Repo);
         let b = bead("b", "open");
         app.detail_cache.insert("b".into(), b.clone());
-        app.detail_side_scroll = 9;
-        app.detail_modal_scroll = 9;
-        app.detail_scroll_id = Some("a".into());
+        app.zoom = Some("a".into());
+        app.zoom_scroll = 9;
+        app.zoom_scroll_id = Some("a".into());
         app.selected = Some("a".into());
         app.select("b".into());
-        assert_eq!(app.detail_side_scroll, 0, "dock restarts at the top");
-        assert_eq!(app.detail_modal_scroll, 0, "modal restarts at the top");
-        assert_eq!(app.detail_scroll_id.as_deref(), Some("b"));
+        assert_eq!(app.zoom_scroll, 0, "zoom restarts at the top");
+        assert_eq!(app.zoom_scroll_id.as_deref(), Some("b"));
     }
 
     #[test]
     fn refresh_detail_preserves_scroll_when_bead_is_unchanged() {
         // US16: acting on a bead from its Detail must not lose the scroll
-        // position. reload() no longer clears detail_scroll_id, so when a
-        // modal action (claim/priority/status) refreshes the SAME bead,
-        // refresh_detail keeps the scroll and link focus intact.
+        // position. reload() no longer clears zoom_scroll_id, so when a
+        // mutation refreshes the SAME bead, refresh_detail keeps the scroll and
+        // link focus intact.
         let mut app = App::base(Mode::Popup, Scope::Repo);
         let b = bead("a", "open");
         app.beads = vec![b.clone()];
         app.detail_cache.insert("a".into(), b);
         app.selected = Some("a".into());
-        app.detail_scroll_id = Some("a".into());
-        app.detail_modal = true;
-        app.detail_modal_scroll = 5;
-        app.detail_link_focus = Some(0);
+        app.zoom = Some("a".into());
+        app.zoom_scroll_id = Some("a".into());
+        app.zoom_scroll = 5;
+        app.zoom_link_focus = Some(0);
         app.refresh_detail();
-        assert_eq!(app.detail_modal_scroll, 5, "scroll preserved on same bead");
-        assert_eq!(
-            app.detail_link_focus,
-            Some(0),
-            "focus preserved on same bead"
-        );
+        assert_eq!(app.zoom_scroll, 5, "scroll preserved on same bead");
+        assert_eq!(app.zoom_link_focus, Some(0), "focus preserved on same bead");
     }
 
     #[test]
-    fn mouse_wheel_scrolls_the_modal_and_clicks_are_swallowed() {
+    fn mouse_wheel_scrolls_the_zoom_and_clicks_are_swallowed() {
         use crate::keys::{handle_key, handle_mouse};
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let mut app = detail_app();
@@ -1698,61 +1726,41 @@ mod tests {
                 },
             );
         };
-        // A click anywhere (e.g. where a board row is) is swallowed by the modal.
+        // A click anywhere (e.g. where a board row is) is swallowed by the zoom.
         scroll(&mut app, MouseEventKind::Down(MouseButton::Left), 5, 5);
         assert_eq!(app.selected, sel, "click must not move the board selection");
 
-        // The wheel scrolls the modal, wherever it is.
+        // The wheel scrolls the zoom, wherever it is.
         scroll(&mut app, MouseEventKind::ScrollDown, 5, 5);
-        assert_eq!(app.detail_modal_scroll, 1);
+        assert_eq!(app.zoom_scroll, 1);
         assert_eq!(app.selected, sel);
         scroll(&mut app, MouseEventKind::ScrollUp, 5, 5);
-        assert_eq!(app.detail_modal_scroll, 0);
+        assert_eq!(app.zoom_scroll, 0);
 
         // Esc still closes.
         handle_key(&mut app, key(KeyCode::Esc));
-        assert!(!app.detail_modal);
+        assert!(app.zoom.is_none());
     }
 
     #[test]
-    fn mouse_wheel_over_the_dock_scrolls_it_not_the_selection() {
+    fn mouse_wheel_over_the_board_moves_the_selection() {
+        // Without a zoom (or any overlay) the wheel moves the board selection,
+        // and the old dock target is gone entirely.
         use crate::keys::handle_mouse;
         use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
         let mut app = App::base(Mode::Popup, Scope::Repo);
-        let mut long = bead("long", "open");
-        long.description = "word ".repeat(300);
-        app.beads = vec![long, bead("other", "open")];
-        app.display = DisplayMode::List; // the wide split (board + dock) only for the List display
+        app.beads = vec![bead("long", "open"), bead("other", "open")];
         app.selected = Some("long".into());
-        // Render once so the dock rect is known to hit-testing.
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
-        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        let dock = app
-            .hits
-            .detail_rect
-            .expect("wide split records the dock rect");
-        let mouse = |app: &mut App, kind: MouseEventKind, col: u16, row: u16| {
-            handle_mouse(
-                app,
-                MouseEvent {
-                    kind,
-                    column: col,
-                    row,
-                    modifiers: KeyModifiers::NONE,
-                },
-            );
-        };
-        // Wheel inside the dock scrolls the dock only.
-        mouse(&mut app, MouseEventKind::ScrollDown, dock.x + 2, dock.y + 2);
         let sel = app.selected.clone();
-        assert!(
-            app.detail_side_scroll > 0,
-            "wheel over the dock scrolls the dock"
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
         );
-        assert_eq!(app.selected, sel, "the board selection does not move");
-        // Wheel outside the dock still moves the board.
-        let sel = app.selected.clone();
-        mouse(&mut app, MouseEventKind::ScrollDown, 2, 2);
         assert_ne!(
             app.selected, sel,
             "wheel over the board moves the selection"
@@ -1760,16 +1768,16 @@ mod tests {
     }
 
     #[test]
-    fn modal_renders_scrollbar_only_when_content_overflows_and_is_85x88() {
+    fn zoom_renders_scrollbar_only_when_content_overflows() {
         use ratatui::{backend::TestBackend, Terminal};
-        // Long body: content overflows the modal, so the thin scrollbar shows.
+        // Long body: content overflows the zoom, so the thin scrollbar shows.
         let mut app = App::base(Mode::Popup, Scope::Repo);
         let mut long = bead("long", "open");
         long.description = "word ".repeat(400);
         app.beads = vec![long.clone()];
         app.detail_cache.insert("long".into(), long);
         app.selected = Some("long".into());
-        app.open_detail();
+        app.open_zoom();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let text: String = term
@@ -1799,72 +1807,32 @@ mod tests {
     }
 
     #[test]
-    fn modal_sized_about_85x88_of_the_terminal() {
+    fn zoom_fills_the_whole_terminal() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut app = detail_app();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        let rect = app.hits.modal_rect.expect("modal rect recorded");
-        assert!(
-            (66..=70).contains(&rect.width),
-            "width ~85% of 80, got {}",
-            rect.width
-        );
-        assert!(
-            (19..=22).contains(&rect.height),
-            "height ~88% of 24, got {}",
-            rect.height
-        );
-        assert!(
-            rect.width < 80 && rect.height < 24,
-            "modal must not fill the whole terminal"
+        let rect = app.hits.zoom_rect.expect("zoom rect recorded");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (0, 0, 80, 24),
+            "zoom must fill the whole terminal, got {rect:?}"
         );
     }
 
     #[test]
-    fn narrow_terminal_floats_the_detail_and_wheel_scrolls_it() {
-        use crate::keys::handle_mouse;
-        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
-        // body.width <= 70 -> the docked Detail floats over the narrow board.
-        let mut app = App::base(Mode::Popup, Scope::Repo);
-        let mut long = bead("long", "open");
-        long.description = "word ".repeat(300);
-        app.beads = vec![long, bead("other", "open")];
-        app.display = DisplayMode::List;
-        app.selected = Some("long".into());
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
-        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        let float = app.hits.detail_rect.expect("narrow float records a rect");
-        let sel = app.selected.clone();
-        handle_mouse(
-            &mut app,
-            MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: float.x + 2,
-                row: float.y + 2,
-                modifiers: KeyModifiers::NONE,
-            },
-        );
-        assert!(
-            app.detail_side_scroll > 0,
-            "wheel over the floated Detail scrolls it"
-        );
-        assert_eq!(app.selected, sel, "the board selection does not move");
-    }
-
-    #[test]
-    fn modal_render_survives_a_degenerate_tiny_terminal() {
+    fn zoom_render_survives_a_degenerate_tiny_terminal() {
         use ratatui::{backend::TestBackend, Terminal};
-        // A 3-row terminal leaves the modal with no inner rows; the scrollbar
+        // A 3-row terminal leaves the zoom with no inner rows; the scrollbar
         // path must not underflow (height - thumb) or touch the buffer.
         let mut app = detail_app();
         let mut term = Terminal::new(TestBackend::new(80, 3)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-        assert!(app.hits.modal_rect.is_some(), "modal rect still recorded");
-        assert!(app.detail_modal, "modal still open across the draw");
+        assert!(app.hits.zoom_rect.is_some(), "zoom rect still recorded");
+        assert!(app.zoom.is_some(), "zoom still open across the draw");
     }
 
-    // ---- Detail modal: copy id + click a linked Bead to jump ----------------
+    // ---- Zoom: copy id + click a linked Bead to jump ------------------------
 
     use crate::bd::types::Dependency;
 
@@ -1893,9 +1861,9 @@ mod tests {
         b
     }
 
-    /// An app with `cur-1` selected and cached (its Detail modal open), plus the
+    /// An app with `cur-1` selected and cached (its zoom open), plus the
     /// linked beads present on the board and pre-cached so jumps don't shell.
-    fn linked_detail_app() -> App {
+    fn linked_zoom_app() -> App {
         let cur = linked_bead();
         let parent = bead("parent-1", "open");
         let blk = bead("blk-1", "open");
@@ -1906,7 +1874,7 @@ mod tests {
             app.detail_cache.insert(b.id.clone(), b.clone());
         }
         app.selected = Some("cur-1".into());
-        app.open_detail();
+        app.open_zoom();
         app
     }
 
@@ -1917,11 +1885,11 @@ mod tests {
     }
 
     #[test]
-    fn detail_modal_renders_a_copy_chip_and_records_its_hit_rect() {
-        let mut app = linked_detail_app();
+    fn zoom_renders_a_copy_chip_and_records_its_hit_rect() {
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         assert!(
-            app.hits.detail_copy.is_some(),
+            app.hits.zoom_copy.is_some(),
             "the [copy] chip must record a hit rect"
         );
     }
@@ -1929,19 +1897,19 @@ mod tests {
     #[test]
     fn y_key_copies_the_shown_bead_id() {
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         handle_key(&mut app, key(KeyCode::Char('y')));
         assert_eq!(app.status_msg, "id copied", "y should copy the shown id");
-        assert!(app.detail_modal, "copy must not close the modal");
+        assert!(app.zoom.is_some(), "copy must not close the zoom");
     }
 
     #[test]
-    fn linked_bead_rows_record_hit_rects_in_the_modal() {
-        let mut app = linked_detail_app();
+    fn linked_bead_rows_record_hit_rects_in_the_zoom() {
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         let ids: Vec<&str> = app
             .hits
-            .detail_links
+            .zoom_links
             .iter()
             .map(|(id, _)| id.as_str())
             .collect();
@@ -1952,19 +1920,19 @@ mod tests {
             ids
         );
         assert!(
-            app.hits.detail_links.iter().all(|(_, r)| r.height >= 1),
+            app.hits.zoom_links.iter().all(|(_, r)| r.height >= 1),
             "every link rect must cover at least one row"
         );
     }
 
     #[test]
-    fn clicking_a_linked_bead_row_jumps_and_keeps_the_modal_open() {
+    fn clicking_a_linked_bead_row_jumps_and_keeps_the_zoom_open() {
         use crate::keys::handle_mouse;
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         // Target the Blocked-by row (the second link).
-        let (_id, rect) = app.hits.detail_links[1].clone();
+        let (_id, rect) = app.hits.zoom_links[1].clone();
         handle_mouse(
             &mut app,
             MouseEvent {
@@ -1979,7 +1947,7 @@ mod tests {
             Some("blk-1"),
             "board follows the jump"
         );
-        assert!(app.detail_modal, "the modal stays open across the jump");
+        assert!(app.zoom.is_some(), "the zoom stays open across the jump");
         assert_eq!(
             app.detail_bead().as_ref().map(|b| b.id.clone()),
             Some("blk-1".into()),
@@ -1994,17 +1962,17 @@ mod tests {
         // Enter on the focused row jumps. So a single Enter must move focus but
         // never the board selection.
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         let before = app.selected.clone();
         handle_key(&mut app, key(KeyCode::Enter));
         assert_eq!(app.selected, before, "first Enter must not jump yet");
         assert_eq!(
-            app.detail_link_focus,
+            app.zoom_link_focus,
             Some(0),
             "first Enter engages focus on the first link"
         );
-        assert!(app.detail_modal, "modal stays open");
+        assert!(app.zoom.is_some(), "zoom stays open");
     }
 
     // ---- keyboard link navigation: f cycles, Enter jumps (eeo.10) -----------
@@ -2012,18 +1980,18 @@ mod tests {
     #[test]
     fn f_key_cycles_focus_through_linked_bead_rows_wrapping() {
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
-        assert_eq!(app.detail_link_focus, None, "starts unfocused");
+        assert_eq!(app.zoom_link_focus, None, "starts unfocused");
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, Some(0), "first f engages link 0");
+        assert_eq!(app.zoom_link_focus, Some(0), "first f engages link 0");
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, Some(1), "second f moves to link 1");
+        assert_eq!(app.zoom_link_focus, Some(1), "second f moves to link 1");
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, Some(2), "third f moves to link 2");
+        assert_eq!(app.zoom_link_focus, Some(2), "third f moves to link 2");
         handle_key(&mut app, key(KeyCode::Char('f')));
         assert_eq!(
-            app.detail_link_focus,
+            app.zoom_link_focus,
             Some(0),
             "f wraps back to the first link"
         );
@@ -2032,32 +2000,32 @@ mod tests {
             Some("cur-1"),
             "cycling focus must not move the board selection"
         );
-        assert!(app.detail_modal, "modal stays open while cycling focus");
+        assert!(app.zoom.is_some(), "zoom stays open while cycling focus");
     }
 
     #[test]
-    fn enter_on_a_focused_link_jumps_and_keeps_the_modal_open() {
+    fn enter_on_a_focused_link_jumps_and_keeps_the_zoom_open() {
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         // f, f -> focus the Blocked-by link (index 1 = blk-1).
         handle_key(&mut app, key(KeyCode::Char('f')));
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, Some(1));
+        assert_eq!(app.zoom_link_focus, Some(1));
         handle_key(&mut app, key(KeyCode::Enter));
         assert_eq!(
             app.selected.as_deref(),
             Some("blk-1"),
             "Enter jumps the board to the focused link"
         );
-        assert!(app.detail_modal, "the modal stays open across the jump");
+        assert!(app.zoom.is_some(), "the zoom stays open across the jump");
         assert_eq!(
             app.detail_bead().as_ref().map(|b| b.id.clone()),
             Some("blk-1".into()),
             "Detail reopens on the jumped-to bead"
         );
         assert_eq!(
-            app.detail_link_focus, None,
+            app.zoom_link_focus, None,
             "focus clears after a jump so the new bead starts fresh"
         );
     }
@@ -2069,58 +2037,52 @@ mod tests {
         draw(&mut app, 80, 24);
         let before = app.selected.clone();
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, None, "no links -> f does nothing");
+        assert_eq!(app.zoom_link_focus, None, "no links -> f does nothing");
         handle_key(&mut app, key(KeyCode::Enter));
-        assert_eq!(
-            app.detail_link_focus, None,
-            "no links -> Enter does nothing"
-        );
+        assert_eq!(app.zoom_link_focus, None, "no links -> Enter does nothing");
         assert_eq!(
             app.selected, before,
             "no links -> nothing can jump the board"
         );
-        assert!(app.detail_modal, "modal stays open");
+        assert!(app.zoom.is_some(), "zoom stays open");
     }
 
     #[test]
-    fn esc_closes_the_modal_and_clears_link_focus() {
+    fn esc_closes_the_zoom_and_clears_link_focus() {
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert!(app.detail_link_focus.is_some());
-        // Esc closes the modal outright (the spec's "Esc closes it"); closing
+        assert!(app.zoom_link_focus.is_some());
+        // Esc closes the zoom outright (the spec's "Esc closes it"); closing
         // resets focus as a side effect. Scroll keys clear focus without closing
         // for the user who only wants to leave link-nav mode.
         handle_key(&mut app, key(KeyCode::Esc));
         assert!(
-            !app.detail_modal,
-            "Esc closes the modal even with focus set"
+            !app.zoom.is_some(),
+            "Esc closes the zoom even with focus set"
         );
-        assert_eq!(
-            app.detail_link_focus, None,
-            "closing the modal clears focus"
-        );
+        assert_eq!(app.zoom_link_focus, None, "closing the zoom clears focus");
     }
 
     #[test]
     fn scrolling_clears_keyboard_link_focus() {
         use crate::keys::handle_key;
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         draw(&mut app, 80, 24);
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert!(app.detail_link_focus.is_some());
+        assert!(app.zoom_link_focus.is_some());
         handle_key(&mut app, key(KeyCode::Char('j')));
         assert_eq!(
-            app.detail_link_focus, None,
-            "scrolling exits keyboard link-focus mode without closing the modal"
+            app.zoom_link_focus, None,
+            "scrolling exits keyboard link-focus mode without closing the zoom"
         );
-        assert!(app.detail_modal, "scroll keeps the modal open");
+        assert!(app.zoom.is_some(), "scroll keeps the zoom open");
         // Home/End also clear focus.
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert!(app.detail_link_focus.is_some());
+        assert!(app.zoom_link_focus.is_some());
         handle_key(&mut app, key(KeyCode::End));
-        assert_eq!(app.detail_link_focus, None, "End clears focus");
+        assert_eq!(app.zoom_link_focus, None, "End clears focus");
     }
 
     #[test]
@@ -2130,7 +2092,7 @@ mod tests {
         // ▶ ring on the focused row.
         use crate::keys::handle_key;
         use ratatui::{backend::TestBackend, Terminal};
-        let mut app = linked_detail_app();
+        let mut app = linked_zoom_app();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let text_unfocused: String = term
@@ -2143,7 +2105,7 @@ mod tests {
         assert!(!text_unfocused.contains('▶'), "no ring before focus is set");
         // f via the key seam engages focus; the next render must show the ring.
         handle_key(&mut app, key(KeyCode::Char('f')));
-        assert_eq!(app.detail_link_focus, Some(0));
+        assert_eq!(app.zoom_link_focus, Some(0));
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let text_focused: String = term
             .backend()
@@ -2168,7 +2130,7 @@ mod tests {
     fn focus_scroll_brings_an_offscreen_link_into_view() {
         use crate::keys::handle_key;
         // A tall bead whose linked rows sit below the fold: engaging focus must
-        // scroll the modal so the focused row lands on screen.
+        // scroll the zoom so the focused row lands on screen.
         let mut app = App::base(Mode::Popup, Scope::Repo);
         let mut tall = bead("tall", "open");
         tall.description = "line\n\n".repeat(40);
@@ -2183,153 +2145,20 @@ mod tests {
         app.detail_cache.insert("tall".into(), tall);
         app.detail_cache.insert("dep-link".into(), dep);
         app.selected = Some("tall".into());
-        app.open_detail();
+        app.open_zoom();
         draw(&mut app, 80, 24);
-        let scrolled_before = app.detail_modal_scroll;
+        let scrolled_before = app.zoom_scroll;
         // f engages focus on the only link (dep-link), which is far below.
         handle_key(&mut app, key(KeyCode::Char('f')));
         draw(&mut app, 80, 24);
         assert!(
-            app.detail_modal_scroll > scrolled_before,
-            "engaging an offscreen link must scroll the modal to reveal it"
+            app.zoom_scroll > scrolled_before,
+            "engaging an offscreen link must scroll the zoom to reveal it"
         );
         assert_eq!(
-            app.detail_link_focus,
+            app.zoom_link_focus,
             Some(0),
             "focus engaged on the only link"
         );
-    }
-
-    // ---- Detail modal: action keys act on the shown bead (eeo.8) ------------
-
-    #[test]
-    fn c_key_claims_the_shown_bead_and_keeps_the_modal_open() {
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        let before = app.status_msg.clone();
-        handle_key(&mut app, key(KeyCode::Char('c')));
-        assert!(app.detail_modal, "claim must not close the modal");
-        // c routed to the claim path (bd shells out on a missing test bead →
-        // error), proving the key is no longer inert.
-        assert_ne!(
-            app.status_msg, before,
-            "c should attempt the claim, not fall through inert"
-        );
-    }
-
-    #[test]
-    fn x_key_opens_a_close_reason_prompt_stacked_over_the_modal() {
-        use crate::input::InputKind;
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('x')));
-        let inp = app.input.as_ref().expect("close-reason prompt opened");
-        match &inp.kind {
-            InputKind::CloseReason(id) => assert_eq!(id, "open-1"),
-            other => panic!("expected CloseReason, got {other:?}"),
-        }
-        assert!(app.detail_modal, "modal stays open under the prompt");
-        // Esc returns to the modal (closes only the prompt).
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(app.input.is_none(), "Esc closes the prompt");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
-    }
-
-    #[test]
-    fn p_key_opens_a_priority_prompt_stacked_over_the_modal() {
-        use crate::input::InputKind;
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('p')));
-        let inp = app.input.as_ref().expect("priority prompt opened");
-        match &inp.kind {
-            InputKind::Priority(id) => assert_eq!(id, "open-1"),
-            other => panic!("expected Priority, got {other:?}"),
-        }
-        assert!(app.detail_modal, "modal stays open under the prompt");
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(app.input.is_none(), "Esc closes the prompt");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
-    }
-
-    #[test]
-    fn n_key_opens_a_note_prompt_stacked_over_the_modal() {
-        use crate::input::InputKind;
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('n')));
-        let inp = app.input.as_ref().expect("note prompt opened");
-        match &inp.kind {
-            InputKind::Note(id) => assert_eq!(id, "open-1"),
-            other => panic!("expected Note, got {other:?}"),
-        }
-        assert!(app.detail_modal, "modal stays open under the prompt");
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(app.input.is_none(), "Esc closes the prompt");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
-    }
-
-    #[test]
-    fn m_key_opens_a_comment_prompt_stacked_over_the_modal() {
-        use crate::input::InputKind;
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('m')));
-        let inp = app.input.as_ref().expect("comment prompt opened");
-        match &inp.kind {
-            InputKind::Comment(id) => assert_eq!(id, "open-1"),
-            other => panic!("expected Comment, got {other:?}"),
-        }
-        assert!(app.detail_modal, "modal stays open under the prompt");
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(app.input.is_none(), "Esc closes the prompt");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
-    }
-
-    #[test]
-    fn s_key_arms_the_status_picker_stacked_over_the_modal() {
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('s')));
-        assert!(app.status_pick, "s arms the status picker");
-        assert!(app.detail_modal, "modal stays open under the picker");
-        // Esc cancels the picker back to the still-open modal.
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(!app.status_pick, "Esc cancels the status picker");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
-    }
-
-    #[test]
-    fn status_picker_digit_is_captured_over_the_modal() {
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('s')));
-        assert!(app.status_pick);
-        // A digit routes to pick_status (bd shells out on a missing test bead);
-        // either way the picker is consumed and the modal stays open.
-        handle_key(&mut app, key(KeyCode::Char('1')));
-        assert!(!app.status_pick, "digit consumes the status picker");
-        assert!(app.detail_modal, "modal stays open after picking");
-    }
-
-    #[test]
-    fn e_key_opens_an_edit_form_for_the_shown_bead_over_the_modal() {
-        use crate::keys::handle_key;
-        let mut app = detail_app();
-        handle_key(&mut app, key(KeyCode::Char('e')));
-        let form = app
-            .create_form
-            .as_ref()
-            .expect("edit form opened for the shown bead");
-        assert_eq!(
-            form.edit_id.as_deref(),
-            Some("open-1"),
-            "form edits the shown bead"
-        );
-        assert!(app.detail_modal, "modal stays open under the form");
-        // Esc returns to the modal.
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(app.create_form.is_none(), "Esc closes the edit form");
-        assert!(app.detail_modal, "Esc returns to the still-open modal");
     }
 }
