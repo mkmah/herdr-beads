@@ -256,14 +256,9 @@ pub struct App {
     pub frontier_collapsed: HashSet<String>,
     pub frontier_show_done: bool,
     pub filter: String,
-    /// The Board's `v` move mode: while on, `h`/`l` (or ←/→) retag the selected
-    /// bead's status to the previous/next column instead of moving the cursor.
-    /// Esc or `v` exits. Only meaningful in the Board context (List or Kanban).
-    pub move_mode: bool,
     /// The zoomed bead's id; `Some` while the full-screen Detail (Zoom) is
-    /// open. Zoom is the only place a bead's rich detail is shown — the old
-    /// Detail modal and side-dock pane are gone. `z`/Enter opens it on the
-    /// selected bead; `z`/Esc returns to the board.
+    /// open. Zoom is the only place a bead's rich detail is shown. `z`/Enter
+    /// opens it on the selected bead; `z`/Esc returns to the board.
     pub zoom: Option<String>,
     pub detail_cache: HashMap<String, Bead>,
     /// Scroll offset for the Zoom view (j/k/↑↓/PgUp/PgDn/Home/End/wheel). The
@@ -326,7 +321,6 @@ impl App {
             frontier_collapsed: HashSet::new(),
             frontier_show_done: false,
             filter: String::new(),
-            move_mode: false,
             zoom: None,
             detail_cache: HashMap::new(),
             zoom_scroll: 0,
@@ -776,56 +770,6 @@ impl App {
         v
     }
 
-    /// Statuses reachable by the `v` move mode, in board order: every board
-    /// status except `closed` (a reason-less retag into closed is not a thing —
-    /// closing goes through `:close <reason>`), plus any custom statuses on the
-    /// board.
-    pub fn move_statuses(&self) -> Vec<String> {
-        self.board_statuses()
-            .into_iter()
-            .filter(|s| s != "closed")
-            .collect()
-    }
-
-    /// `v` move mode: toggle it on the selected bead (no-op with no selection,
-    /// and inert outside the Board context where status is not the axis).
-    pub fn toggle_move_mode(&mut self) {
-        if self.context != Context::Board {
-            return;
-        }
-        if self.selected.is_none() {
-            return;
-        }
-        self.move_mode = !self.move_mode;
-        if self.move_mode {
-            self.status_msg = "move: h/l retags status (Esc exits)".into();
-        }
-    }
-
-    /// Move the selected bead to the previous/next status in board order
-    /// (the `v` move mode's action). Clamps at either end; dispatching through
-    /// `apply_status` runs the same `bd::set_status` as `:status <status>`.
-    pub fn move_selected(&mut self, dir: i32) {
-        if self.focus != Focus::Main {
-            return; // h/l are a no-op while the side stack owns the keys
-        }
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
-            return;
-        };
-        let statuses = self.move_statuses();
-        let Some(idx) = statuses.iter().position(|s| *s == cur) else {
-            return;
-        };
-        let ni = (idx as i32 + dir).clamp(0, statuses.len() as i32 - 1) as usize;
-        if ni == idx {
-            return;
-        }
-        self.apply_status(&id, &statuses[ni]);
-    }
-
     /// Open the centered `c` action menu on the selected bead (a toggle: `c`
     /// while open closes it). No-op without a selection.
     pub fn open_action_menu(&mut self) {
@@ -1010,36 +954,13 @@ impl App {
         }
     }
 
-    /// Toggle this pane between docked and fullscreen via herdr's native zoom.
-    /// herdr owns the zoom state; we run it on the pane we live in (HERDR_PANE_ID),
-    /// falling back to the focused pane when the env var is absent.
-    pub fn toggle_zoom(&mut self) {
-        let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string());
-        let pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(["pane", "zoom", "--toggle"]);
-        if pane.is_empty() {
-            cmd.arg("--current");
-        } else {
-            cmd.args(["--pane", &pane]);
-        }
-        // Silent on success (no status message); only surface real failures.
-        match cmd.output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                self.show_error(format!(
-                    "zoom: {}",
-                    err.trim().chars().take(80).collect::<String>()
-                ));
-            }
-            Err(e) => self.show_error(format!("zoom: {e}")),
-        }
-    }
-
     /// Focus the selected bead's status group: collapse every other group, or
-    /// expand all again when already focused. A no-op-friendly solo toggle.
+    /// expand all again when already focused. Board-only (status groups live in
+    /// the Board context); a no-op-friendly solo toggle.
     pub fn focus_status(&mut self) {
+        if self.context != Context::Board {
+            return;
+        }
         let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
             return;
         };
@@ -2326,68 +2247,24 @@ mod tests {
         assert!(text.contains("Claim"), "the regular actions stay");
     }
 
-    // ---------------------------------------------------------- v move mode
-
     #[test]
-    fn v_toggles_move_mode_on_a_board_selection_only() {
-        use crate::keys::handle_key;
-        // Board + selection: v turns it on, and shows the hint.
-        let mut app = App::base(Mode::Popup, Scope::Repo);
-        app.beads = vec![bead("a", "open"), bead("b", "in_progress")];
-        app.selected = Some("a".into());
-        handle_key(&mut app, key(KeyCode::Char('v')));
-        assert!(app.move_mode, "v enters move mode");
-        assert!(app.status_msg.contains("h/l retags"));
-        // v again exits.
-        handle_key(&mut app, key(KeyCode::Char('v')));
-        assert!(!app.move_mode, "v toggles move mode off");
-        // Esc exits too.
-        handle_key(&mut app, key(KeyCode::Char('v')));
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(!app.move_mode, "Esc exits move mode");
-    }
-
-    #[test]
-    fn v_needs_a_selection_and_the_board_context() {
-        use crate::keys::handle_key;
-        let mut app = App::base(Mode::Popup, Scope::Repo);
-        app.beads = vec![bead("a", "open")];
-        app.selected = None;
-        handle_key(&mut app, key(KeyCode::Char('v')));
-        assert!(!app.move_mode, "no selection -> no move mode");
-        // Outside the Board context v is inert (status is not the axis).
-        app.selected = Some("a".into());
+    fn focus_status_is_board_only_and_never_mutates_other_contexts() {
+        // `F` is documented as a Board key; pressing it in Frontier or Maps
+        // must not touch the Board's `collapsed` set behind the scenes.
+        let mut app = frontier_app();
         app.set_context(Context::Frontier);
-        handle_key(&mut app, key(KeyCode::Char('v')));
-        assert!(!app.move_mode, "v is Board-only");
-    }
-
-    #[test]
-    fn move_statuses_skip_closed_so_a_retag_is_never_reason_less() {
-        let mut app = App::base(Mode::Popup, Scope::Repo);
-        app.beads = vec![bead("a", "custom")];
-        let s = app.move_statuses();
-        assert!(!s.contains(&"closed".to_owned()), "closed is excluded");
-        assert!(s.contains(&"custom".to_owned()), "custom statuses survive");
-        assert!(s.contains(&"open".to_owned()));
-    }
-
-    #[test]
-    fn move_selected_stays_inert_while_the_side_stack_owns_the_keys() {
-        // The dispatch would run `bd update`; the early-return paths must
-        // bail before any subprocess. Side focus is the first guard.
-        let mut app = App::base(Mode::Popup, Scope::Repo);
-        app.beads = vec![bead("a", "open")];
-        app.selected = Some("a".into());
-        app.set_focus(Focus::Side);
-        app.move_mode = true;
-        app.move_selected(1); // must return without touching bd
-        assert_eq!(app.selected.as_deref(), Some("a"));
-        // No selection also bails.
-        app.set_focus(Focus::Main);
-        app.selected = None;
-        app.move_selected(1); // must return without touching bd
-        assert!(app.selected.is_none());
+        app.collapsed.clear();
+        app.focus_status();
+        assert!(
+            app.collapsed.is_empty(),
+            "F in Frontier must not collapse Board groups"
+        );
+        app.set_context(Context::Maps);
+        app.focus_status();
+        assert!(
+            app.collapsed.is_empty(),
+            "F in Maps must not collapse Board groups"
+        );
     }
 
     fn command_app(id: Option<&str>) -> App {
@@ -3222,9 +3099,9 @@ mod tests {
         // The board-scoped keys AND the door keys (c menu / : command bar)
         // all fall through inert while the zoom owns the screen. The old
         // per-key action dispatches are gone (they now live behind the doors,
-        // herdr-beads-yqn.3.3); `d`, the Detail toggle, is deleted entirely.
+        // herdr-beads-yqn.3.3).
         for c in [
-            'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'G', 'K', 'c',
+            'h', 'l', '1', '2', '[', ']', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'v', 'G', 'K', 'c',
             'x', 'p', 's', 'n', 'm', 'e', ':',
         ] {
             handle_key(&mut app, key(KeyCode::Char(c)));

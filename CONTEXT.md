@@ -1,8 +1,8 @@
 # herdr-beads
 
 A beads (bd) issue tracker board for herdr terminals. Shows bd issues as a
-List / Table / Kanban / Frontier board view, docked as a side panel or a
-floating popup.
+side-stack shell of contexts (Board · Frontier · Maps), docked as a side panel
+or floating popup.
 
 ## Language
 
@@ -14,10 +14,10 @@ view and the subject of the Detail panel.
 _Avoid_: issue, task, ticket
 
 **Detail**:
-The side panel or modal that shows one bead's full record, enriched by `bd
-show`. When open, it shows a bead's header, markdown-rendered description and
+The full record of one bead, enriched by `bd show`, shown via **Zoom**
+(`z`/Enter). It renders a bead's header, markdown-rendered description and
 notes, its dependency relationships, and its comments.
-_Avoid_: detail view, info panel
+_Avoid_: detail view, info panel, modal
 
 **Blocked by**:
 The beads that block *this* bead — this bead's own `dependencies[]` whose

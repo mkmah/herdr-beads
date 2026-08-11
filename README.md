@@ -15,56 +15,79 @@
   <a href="#configuration">configuration</a>
 </p>
 
-A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](https://herdr.dev). Your `bd` issues as a **List**, a **Table**, or a **Kanban**, docked as a narrow sidebar beside your agents or floating as a full-screen popup. One small Rust/ratatui binary: keyboard-first, mouse-optional, and transparent so your terminal shows through.
+A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](https://herdr.dev). Your `bd` issues as a **List** or a **Kanban**, with a side stack of contexts (Board · Frontier · Maps), docked as a narrow sidebar beside your agents or floating as a full-screen popup. One small Rust/ratatui binary: keyboard-first, mouse-optional, and transparent so your terminal shows through.
 
-`bd` is where the work lives; herdr-beads is the window onto it. Cards are `bd` issues, columns are `bd` statuses, moving a card runs `bd update --status`, and creating one runs `bd create`. The board never invents its own store.
+`bd` is where the work lives; herdr-beads is the window onto it. Cards are `bd` issues, columns are `bd` statuses, and every edit runs a `bd` command. The board never invents its own store.
 
 ## Features
 
-- **Three views, one keystroke apart** (`K` or `Tab`), switched in process (instant, no respawn, no lost state):
-  - **List**: grouped by status, collapsible, one bead per line, with an inline detail pane.
-  - **Table**: flat, aligned columns, the only re-sortable view (`o` cycles status, priority, changed).
-  - **Kanban**: one column per status. `v` then arrows retag a card across columns.
+- **One shell, three contexts** — a persistent left side-stack selects the active surface:
+  - **Board** (the home screen): status-grouped list with foldable group headings and a priority chip per row, or **Kanban** columns (a display mode of the same board, toggled with `Shift+K`).
+  - **Frontier**: the wayfinder index — maps, their ready children, other ready work, and a folded done/blocked section.
+  - **Maps**: the wayfinder map epics.
+- **Zoom replaces the modal** (`z` or `Enter`): a bead's full Detail — description, notes, dependencies, comments — fills the whole screen. `z`/`Esc` returns to the exact scroll position you left. No stacked modal, no detail pane.
 - **Two surfaces from the same binary**, each a single toggle key:
   - **Docked sidebar**: pinned to the left of the tab, narrowed to a sidebar column.
   - **Floating popup**: a wide, full board over your layout.
-- **Real edits, straight to `bd`**: claim, close (with a required reason), set priority, add a note (`bd note`) or a comment (`bd comment`), and a create/edit flow.
-- **Create & edit from the doors**: `:create` / `:edit` or the `c` menu opens a compact centered flow (Type, Priority, Title, Description, Assignee, Parent epic, Labels, and a start-in-backlog toggle) that keeps the board visible. Every field `bd create` supports.
+- **Two action doors, no per-key actions**: every bead edit goes through the centered `c` action menu or the `:` command bar (`:claim`, `:close <reason>`, `:priority 0-4`, `:status <s>`, `:note`, `:comment`, `:create`, `:edit`, `:launch [<id>]`).
+- **Create & edit from the doors**: `:create` / `:edit` or the `c` menu opens a compact centered form (Type, Priority, Title, Description, Assignee, Parent epic, Labels, and a start-in-backlog toggle) that keeps the board visible.
 - **Types at a glance**: each row carries a type tag (epic, bug `B`, feature `F`, chore `C`, spike `S`, story `Y`, decision `D`, task), colored so epics stand out.
-- **Detail everywhere** (`d` or `Enter`): description, dependencies, notes, and counts, enriched by `bd show`. It renders below the list in a narrow sidebar, beside it when wide, or as a modal.
+- **Wayfinder launch**: from a Frontier or Maps row, `Space`/`L` (or the `c` menu / `:launch`) opens a launch picker that hands a `/wayfinder <id>` or `/implement <id>` prompt to a new agent tab or pane.
 - **Repo-scoped automatically**: the board reads the `bd` database of the herdr window's project. `g` flips to `--global` if you run a shared-server bd database.
-- **Transparent**: no solid background. Your terminal theme, image, or blur shows through. Selection and the active tab keep an accent for legibility.
-- **Mouse-optional**: click the view tabs, click a card or row, scroll. Everything also has a key.
+- **Transparent**: no solid background. Your terminal theme, image, or blur shows through. Selection and the active context keep an accent for legibility.
+- **Mouse-optional**: click the side-stack contexts, click a card or row, scroll. Everything also has a key.
 
 ## Keys
 
-Mouse works everywhere; every action also has a key.
+Mouse works everywhere; every action also has a key. The footer always shows the 5–8 keys valid in the current context; `?` opens the full list.
+
+**Everywhere**
 
 | Key | Action |
 | --- | --- |
-| `K`, `Tab` | cycle view (List, Table, Kanban) |
-| `j` `k` up/down | move selection |
-| `h` `l` left/right | kanban: change column. list: collapse or expand a group |
-| `1`..`9` | jump to the Nth status group |
-| `[` `]` | jump to the previous or next status group |
-| `Enter` | open the detail modal |
-| `d` | toggle the detail pane (side when wide, below when narrow) |
-| `v` | move mode, then arrows retag the card's status |
-| `c` | claim (sets in_progress and assigns you) |
-| `x` | close (prompts for a reason) |
-| `p` | set priority (0 to 4) |
-| `n` | add a note (`bd note`) |
-| `m` | add a comment (`bd comment`) |
-| `:create` | open the compact new-bead flow (`:edit` prefills the selected bead) |
-| `o` | table: cycle sort (status, priority, changed) |
-| `/` | filter. `Esc` clears it |
-| `g` | scope: repo or global |
-| `C` | show or hide closed |
+| `Tab` | move focus: side stack ⇄ main board |
+| `j` `k` `↑` `↓` | move selection (side: context · main: row) |
+| `z` / `Enter` | zoom a bead's full Detail (`z` / `Esc` back) |
+| `c` | centered action menu on the selected bead |
+| `:` | command bar — `:claim` · `:close <reason>` · `:priority 0-4` · `:status <s>` · `:note` · `:comment` · `:create` · `:edit` · `:launch [<id>]` |
+| `/` | filter (`Esc` clears it) |
+| `g` | toggle scope repo ⇄ global |
 | `r` | refresh from `bd` |
 | `?` | key help overlay |
-| `q` | quit. `Esc` only backs out a layer, it never quits |
+| `q` | quit (`Esc` only backs out a layer, never quits) |
 
-**Create & edit flow** (`:create`, `:edit`, or the `c` menu): a compact centered form. `Tab` and arrows-up/down move between fields, arrows-left/right cycle Type, Priority, and Parent epic, `Space` toggles start-deferred, `Enter` creates (or saves the edit), `Esc` cancels. The board stays visible behind it throughout.
+**Board**
+
+| Key | Action |
+| --- | --- |
+| `Shift+K` | toggle list ⇄ kanban |
+| `h` `l` `←` `→` | kanban: move selection across columns |
+| `1`–`9` `[` `]` | jump to status group N / prev · next |
+| `F` | focus: show only this status group |
+| `C` | show or hide closed beads |
+
+**Frontier**
+
+| Key | Action |
+| --- | --- |
+| `h` `l` `←` `→` | fold / unfold the selected map's children |
+| `Space` / `L` | launch the selected row (map → wayfinder, else implement) |
+| `C` | toggle the done/blocked fold |
+
+**Maps**
+
+| Key | Action |
+| --- | --- |
+| `Space` / `L` | launch the selected map |
+
+**Zoom (full-screen Detail)**
+
+| Key | Action |
+| --- | --- |
+| `j` `k` `↑` `↓` `PgUp` `PgDn` | scroll the detail |
+| `f` | focus the next linked bead (Parent / Blocked by / Blocks) |
+| `Enter` | jump to the focused linked bead (or engage focus) |
+| `y` | copy the shown bead's id |
 
 ## Install
 
@@ -109,7 +132,7 @@ The plugin also exposes its actions in herdr's command palette: **Beads: toggle 
 - **bd bridge.** Every read (`bd list`, `bd ready`, `bd show`) and write (`bd update --status`, `--claim`, `bd close -r`, `bd priority`, `bd note`, `bd comment`, `bd create`) is a subprocess call built as an argv vector, never a shell string, so titles, notes, and reasons cannot be shell-injected. Writes are local; syncing (`bd dolt push`) stays your deliberate step.
 - **Repo resolution.** herdr runs the pane in the plugin's directory, so the binary asks herdr (`HERDR_WORKSPACE_ID` plus `herdr pane list`) for the focused pane's working directory and runs `bd` there. The board scopes to the project the window is on, with no configuration.
 - **Columns are statuses.** The board's groups and columns are `bd`'s statuses (`open`, `in_progress`, `blocked`, `deferred`, `closed`, `pinned`, `hooked`, plus any custom ones). Closed is hidden until you press `C`.
-- **In-process views.** List, Table, and Kanban are three renderers over one selection, kept by bead id, so the selection survives view switches and reloads.
+- **In-process contexts.** Board, Frontier, and Maps are three renderers over one selection, kept by bead id, so the selection survives context switches and reloads.
 
 ### Data model
 
@@ -117,7 +140,7 @@ The plugin also exposes its actions in herdr's command palette: **Beads: toggle 
 | --- | --- |
 | Column or group | issue **status** |
 | Card | a `bd` issue (`bd list`, `bd ready`) |
-| Move a card | `bd update <id> --status <s>` |
+| Retag a status | `bd update <id> --status <s>` (`:status` / `c` menu) |
 | Claim, close, priority | `bd update --claim`, `bd close -r`, `bd priority` |
 | Note, comment | `bd note`, `bd comment` |
 | New bead (epic parent, labels, and more) | `bd create -t ... -p ... --parent ... -l ...` |
@@ -139,7 +162,7 @@ cd /path/to/a/repo/with/beads
 /path/to/herdr-beads/target/release/herdr-beads --selftest --global   # global scope
 ```
 
-`--selftest` prints the grouped board as plain text, the same data the TUI renders.
+`--selftest` prints the grouped board, the frontier index, and the maps index as plain text — the same data the three contexts render.
 
 ## Uninstall
 

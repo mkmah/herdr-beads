@@ -22,7 +22,6 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Tab", "focus"),
             ("j/k", "move"),
             ("h/l", "columns"),
-            ("v", "move card"),
             ("Shift+K", "list"),
             ("z", "zoom"),
             ("c", "actions"),
@@ -32,7 +31,6 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Surface::BoardList => vec![
             ("Tab", "focus"),
             ("j/k", "move"),
-            ("v", "move card"),
             ("Shift+K", "kanban"),
             ("z", "zoom"),
             ("c", "actions"),
@@ -63,42 +61,57 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     }
 }
 
+/// The `?` help overlay: every key that works, grouped by the context it
+/// belongs to. Mirrors the new shell — Board (List + Kanban), Frontier, Maps,
+/// Zoom, and the shared overlays (launch picker, create/edit form, action
+/// menu) — so the user never sees a key that does nothing. Section headers
+/// are emitted as `(header, "")` pairs the renderer bolds.
 pub fn help_lines() -> Vec<(&'static str, &'static str)> {
     vec![
+        ("─ everywhere ─", ""),
         ("Tab", "move focus: side stack ⇄ main board"),
         ("j k ↑ ↓", "move selection (side: context · main: row)"),
-        ("h l ← →", "kanban: column · frontier: fold a map"),
-        ("Shift+K", "board: toggle list ⇄ kanban"),
-        ("v", "board: move mode — h/l (or ←→) retags the card's status (Esc exits)"),
-        ("1-9", "jump to status group N (Board only)"),
-        ("[ ]", "jump to prev / next status group (Board only)"),
         ("z / Enter", "zoom a bead's full Detail (z / Esc back)"),
-        ("f / ⏎", "zoom: focus next linked bead / jump to it"),
-        (
-            "Space / L",
-            "frontier/maps: launch the selected row (map → wayfinder, else implement)",
-        ),
-        (
-            "Enter · Ctrl+Enter",
-            "in the launch picker: launch focused / keep the board (Esc cancels)",
-        ),
         ("c", "centered action menu on the selected bead"),
         (
             ":",
-            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit · :launch [<id>]",
+            "command bar — :claim · :close <reason> · :priority 0-4 · :status <s> · :note · :comment · :create · :edit · :launch [<id>]",
         ),
-        ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
-        (
-            "C",
-            "toggle closed (Board · Frontier: local done/blocked section)",
-        ),
         ("r", "refresh from bd"),
-        ("f", "zoom pane fullscreen (toggle)"),
         ("? ", "this help"),
         ("q", "quit"),
         ("Esc", "back out a layer (never quits)"),
+        ("─ board ─", ""),
+        ("Shift+K", "toggle list ⇄ kanban"),
+        ("h l ← →", "kanban: move selection across columns"),
+        ("1-9  [ ]", "jump to status group N / prev · next"),
+        ("F", "focus: show only this status group"),
+        ("C", "show or hide closed beads"),
+        ("─ frontier ─", ""),
+        ("h l ← →", "fold / unfold the selected map's children"),
+        ("Space / L", "launch the selected row (map → wayfinder, else implement)"),
+        ("C", "toggle the done/blocked fold"),
+        ("─ maps ─", ""),
+        ("Space / L", "launch the selected map"),
+        ("─ zoom (full-screen detail) ─", ""),
+        ("j k ↑ ↓ PgUp PgDn", "scroll the detail"),
+        ("f", "focus the next linked bead (Parent / Blocked by / Blocks)"),
+        ("Enter", "jump to the focused linked bead (or engage focus)"),
+        ("y", "copy the shown bead's id"),
+        ("─ launch picker ─", ""),
+        (
+            "Enter · Ctrl+Enter",
+            "launch focused (board closes) · launch keep-focus",
+        ),
+        ("Tab ↑↓ ←→", "move field / cycle agent · surface"),
+        ("y", "copy the exact command text"),
+        ("─ create & edit ─", ""),
+        ("Tab ↑↓", "move between fields"),
+        ("← →", "cycle Type · Priority · Parent epic"),
+        ("Space", "toggle start-deferred"),
+        ("Enter · Esc", "create/save · cancel"),
     ]
 }
 
@@ -386,10 +399,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Esc => {
             // Esc never quits (use q) - it only backs out of a layer.
             // (The Zoom view's Esc is handled by the zoom branch above.)
-            if app.move_mode {
-                app.move_mode = false;
-                app.status_msg = "move mode off".into();
-            } else if !app.filter.is_empty() {
+            if !app.filter.is_empty() {
                 app.clear_filter();
             }
         }
@@ -398,20 +408,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Char('j') | KeyCode::Down => app.nav_vert(1),
         KeyCode::Char('k') | KeyCode::Up => app.nav_vert(-1),
-        KeyCode::Char('h') | KeyCode::Left => {
-            if app.move_mode {
-                app.move_selected(-1);
-            } else {
-                app.nav_horiz(-1);
-            }
-        }
-        KeyCode::Char('l') | KeyCode::Right => {
-            if app.move_mode {
-                app.move_selected(1);
-            } else {
-                app.nav_horiz(1);
-            }
-        }
+        KeyCode::Char('h') | KeyCode::Left => app.nav_horiz(-1),
+        KeyCode::Char('l') | KeyCode::Right => app.nav_horiz(1),
         KeyCode::Home => app.nav_vert(i32::MIN / 2),
         KeyCode::Char('G') | KeyCode::End => app.nav_vert(i32::MAX / 2),
 
@@ -442,7 +440,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         // e edit) are gone — every action goes through the doors now.
         KeyCode::Char('c') => app.open_action_menu(),
         KeyCode::Char(':') => app.open_input(InputKind::Command),
-        KeyCode::Char('v') => app.toggle_move_mode(),
         KeyCode::Char('F') => app.focus_status(),
 
         KeyCode::Char('/') => app.open_input(InputKind::Filter),
@@ -456,7 +453,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('r') => app.reload(),
-        KeyCode::Char('f') => app.toggle_zoom(),
         // Space/L is the launch shortcut on the surfaces that show maps and
         // frontier children (Frontier, Maps). Launchability itself is a row
         // property, so the c menu and the :wayfinder/:implement verbs still
@@ -536,7 +532,7 @@ mod tests {
         a.display = DisplayMode::List;
         let keys = key_labels(&a);
         assert!(keys.contains(&"Shift+K"), "board can toggle List→Kanban");
-        assert!(keys.contains(&"v"), "board move mode is listed");
+        assert!(!keys.contains(&"v"), "move mode is gone entirely");
         assert!(keys.contains(&"/"), "list filtering is live");
         assert!(!keys.contains(&"Space/L"), "Space/L is Frontier/Maps only");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in the list");
@@ -572,7 +568,7 @@ mod tests {
         assert!(keys.contains(&"h/l"), "frontier folds maps on h/l");
         assert!(keys.contains(&"C"), "done/blocked is a frontier key");
         assert!(!keys.contains(&"Shift+K"), "no List⇄Kanban in frontier");
-        assert!(!keys.contains(&"v"), "move mode is board-only");
+        assert!(!keys.contains(&"v"), "move mode is gone from every surface");
         assert!(
             !keys.contains(&"a"),
             "create is a door (:create / c menu), not a key"
@@ -725,8 +721,9 @@ mod tests {
             );
         }
         // The doors replace the per-key action verbs in the help, not just the
-        // footer: claim/close/priority/status/note/comment are no longer keys.
-        for gone in ["x", "p", "s", "n", "m"] {
+        // footer: claim/close/priority/status/note/comment are no longer keys,
+        // and `v` is unbound entirely (retag goes through :status / c menu).
+        for gone in ["x", "p", "s", "n", "m", "v"] {
             assert!(
                 !help_lines().iter().any(|(k, _)| *k == gone),
                 "the {gone} per-key action must be gone from help"

@@ -673,10 +673,20 @@ pub fn render_help(f: &mut Frame, area: Rect) {
         Line::raw(""),
     ];
     for (k, d) in help_lines() {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {:<10}", k), Style::default().fg(theme::YELLOW)),
-            Span::styled(d.to_string(), Style::default().fg(theme::SUBTEXT)),
-        ]));
+        if d.is_empty() {
+            // A section header: the key text is the label, no description.
+            lines.push(Line::from(Span::styled(
+                format!(" {k}"),
+                Style::default()
+                    .fg(theme::MAUVE)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<10}", k), Style::default().fg(theme::YELLOW)),
+                Span::styled(d.to_string(), Style::default().fg(theme::SUBTEXT)),
+            ]));
+        }
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(

@@ -1,15 +1,17 @@
 # herdr-beads - a beads (bd) board for herdr.
 #
 # One Rust/ratatui binary, two surfaces:
-#   - a docked side panel (List-first)      -> [[panes]] dock  + open-dock.sh
-#   - a floating popup big board (Kanban)    -> [[panes]] board + open-board.sh
-# Both toggle List / Table / Kanban in-process. Data is your bd issues.
+#   - a docked side panel (Board-first)                -> [[panes]] dock  + open-dock.sh
+#   - a floating popup big board                       -> [[panes]] board + open-board.sh
+# One shell with a side stack of contexts (Board / Frontier / Maps); the Board
+# toggles List / Kanban. Zoom (z/Enter) shows a bead's full Detail full-screen.
+# Data is your bd issues.
 
 id = "herdr-beads"
 name = "herdr-beads"
 version = "0.1.0"
 min_herdr_version = "0.7.0"
-description = "A beads (bd) board for herdr: List / Table / Kanban over your bd issues, docked or floating."
+description = "A beads (bd) board for herdr: a side-stack shell (Board / Frontier / Maps) over your bd issues, docked or floating."
 platforms = ["linux", "macos"]
 
 # Built at install time. (A prebuilt fetch-or-build script can replace this later;

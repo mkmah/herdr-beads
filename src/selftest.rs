@@ -52,44 +52,65 @@ pub fn run(scope: Scope) -> Result<()> {
 
     println!("Frontier");
     print_frontier(&beads);
+    println!();
+    println!("Maps");
+    print_maps(&beads);
     Ok(())
 }
 
 /// The derived frontier index as plain text: maps → frontier children → other
 /// ready → done/blocked, each row with its classification tag. A headless view
-/// of the same rows the Frontier tab renders.
+/// of the same rows the Frontier context renders.
 fn print_frontier(beads: &[Bead]) {
-    let rows = frontier::frontier_rows(beads);
-    let find = |id: &str| beads.iter().find(|b| b.id == id);
-    for row in &rows {
-        let b = find(&row.id).expect("frontier row id exists in beads");
-        let prefix = match row.kind {
-            Kind::Map => "M ",
-            Kind::Child => "    - ",
-            Kind::Other => "  o ",
-            Kind::Folded => "    · ",
-        };
-        let tag = row.tag.label();
-        let status = match row.kind {
-            // Stored status of a blocked bead is `open`; the folded badge shows
-            // the derived state instead.
-            Kind::Folded if frontier::is_blocked(beads, b) => "blocked",
-            Kind::Folded => "closed",
-            _ => "",
-        };
-        let suffix = if status.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", status)
-        };
-        println!(
-            "{}{:<10} P{}{:<9} {}{}",
-            prefix,
-            row.id,
-            b.priority,
-            format!("[{}]", tag),
-            b.title.chars().take(60).collect::<String>(),
-            suffix
-        );
+    for row in &frontier::frontier_rows(beads) {
+        print_frontier_row(beads, row);
     }
+}
+
+/// The wayfinder map rows the Maps context renders (the `Kind::Map` rows of
+/// the frontier derivation), as plain text.
+fn print_maps(beads: &[Bead]) {
+    for row in frontier::frontier_rows(beads)
+        .iter()
+        .filter(|r| r.kind == Kind::Map)
+    {
+        print_frontier_row(beads, row);
+    }
+}
+
+/// One frontier row as a single plain-text line, shared by the Frontier and
+/// Maps dumps so the two contexts never drift in format.
+fn print_frontier_row(beads: &[Bead], row: &frontier::Row) {
+    let b = beads
+        .iter()
+        .find(|b| b.id == row.id)
+        .expect("frontier row id exists in beads");
+    let prefix = match row.kind {
+        Kind::Map => "M ",
+        Kind::Child => "    - ",
+        Kind::Other => "  o ",
+        Kind::Folded => "    · ",
+    };
+    let tag = row.tag.label();
+    // Stored status of a blocked bead is `open`; the folded badge shows the
+    // derived state instead.
+    let status = match row.kind {
+        Kind::Folded if frontier::is_blocked(beads, b) => "blocked",
+        Kind::Folded => "closed",
+        _ => "",
+    };
+    let suffix = if status.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", status)
+    };
+    println!(
+        "{}{:<10} P{} {:<9} {}{}",
+        prefix,
+        row.id,
+        b.priority,
+        format!("[{}]", tag),
+        b.title.chars().take(60).collect::<String>(),
+        suffix
+    );
 }
