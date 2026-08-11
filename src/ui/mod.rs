@@ -54,8 +54,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     widgets::render_status_bar(f, rows[2], app);
 
-    if let Some(fm) = app.create_form.as_ref() {
-        widgets::render_create_form(f, area, fm);
+    if let Some(fm) = app.create_form.as_mut() {
+        app.hits.form_height = widgets::render_create_form(f, area, fm);
     }
     if let Some(p) = app.launch_picker.as_ref() {
         widgets::render_launch_picker(f, area, &app.config, &mut app.hits, p);

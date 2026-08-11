@@ -29,6 +29,9 @@ pub struct CreateForm {
     pub epic_idx: usize,
     pub deferred: bool,
     pub field: u8,
+    /// Wrapped-row scroll offset for the form body, so a very long description
+    /// (or any field that wraps past the box) stays editable. Clamped at render.
+    pub scroll: usize,
     /// (id, title) of epics available as a parent.
     pub epics: Vec<(String, String)>,
     /// Some(id) when the form edits an existing bead; None for a new bead.
@@ -47,6 +50,7 @@ impl CreateForm {
             epic_idx: 0,
             deferred: false,
             field: F_TITLE,
+            scroll: 0,
             epics,
             edit_id: None,
         }

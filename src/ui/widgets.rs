@@ -212,15 +212,11 @@ pub fn render_error_toast(f: &mut Frame, area: Rect, toast: &crate::app::Toast) 
         .border_style(Style::default().fg(theme::RED))
         .title(Span::styled(
             " error ",
-            Style::default()
-                .fg(theme::RED)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme::RED).add_modifier(Modifier::BOLD),
         ))
         .style(Style::default().bg(Color::Reset));
     f.render_widget(
-        Paragraph::new(text)
-            .block(block)
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(text).block(block).wrap(Wrap { trim: true }),
         rect,
     );
 }
@@ -295,27 +291,19 @@ pub fn render_action_menu(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
+pub fn render_create_form(f: &mut Frame, area: Rect, form: &mut CreateForm) -> u16 {
     use crate::form::{
         F_ASSIGNEE, F_BACKLOG, F_DESC, F_EPIC, F_LABELS, F_PRIORITY, F_TITLE, F_TYPE,
     };
-    // A compact centered popup, not a full-screen overlay: the box hugs its
-    // content (10 rows + borders) so the board stays visible around it while a
-    // bead is created or edited. Tall/wide enough that a multi-line description
-    // wraps inside the box instead of clipping at its border.
-    let box_w = 72u16.min(area.width.saturating_sub(2)).max(24);
-    let box_h = 16u16.min(area.height).max(3);
-    let rect = Rect::new(
-        area.x + area.width.saturating_sub(box_w) / 2,
-        area.y + area.height.saturating_sub(box_h) / 2,
-        box_w,
-        box_h,
-    );
+    // A large centered popup (68% × 84% of the screen — the proportions the
+    // edit flow used before the compact 16-row box) so every field fits and a
+    // long description wraps and scrolls inside the box instead of clipping.
+    let rect = centered_rect(68, 84, area);
     f.render_widget(Clear, rect);
     let title = if form.edit_id.is_some() {
-        " Edit bead - Enter save · Esc cancel "
+        " Edit bead - Enter save · Esc cancel · PgUp/PgDn scroll "
     } else {
-        " New bead - Enter create · Esc cancel "
+        " New bead - Enter create · Esc cancel · PgUp/PgDn scroll "
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -359,6 +347,8 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
         theme::MAUVE
     };
 
+    // Field order in `lines` must match the F_* field indices (lines[field] is
+    // the focused row, whose last wrapped line holds the caret).
     let lines = vec![
         Line::from(vec![
             label(F_TYPE, "Type"),
@@ -422,12 +412,58 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
             Style::default().fg(theme::OVERLAY0),
         )),
     ];
+
+    // Keep the caret (the last wrapped row of the focused field) on screen, so
+    // typing a very long description auto-scrolls instead of clipping.
+    let inner = block.inner(rect);
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    if width > 0 && height > 0 {
+        let tops = crate::views::detail::wrapped_tops(&lines, width);
+        let fi = form.field as usize;
+        let caret_row =
+            tops[fi] + crate::views::detail::wrapped_row_count(&lines[fi..fi + 1], width) - 1;
+        if caret_row < form.scroll {
+            form.scroll = caret_row;
+        } else if caret_row >= form.scroll.saturating_add(height) {
+            form.scroll = caret_row - height + 1;
+        }
+    }
+    let total = crate::views::detail::wrapped_row_count(&lines, width);
+    let overflow = height > 0 && total > height;
+    let off = if overflow {
+        form.scroll.min(total - height)
+    } else {
+        0
+    };
+    form.scroll = off;
     f.render_widget(
         Paragraph::new(lines)
             .block(block)
-            .wrap(Wrap { trim: false }),
+            .wrap(Wrap { trim: false })
+            .scroll((off as u16, 0)),
         rect,
     );
+    if overflow && width > 0 {
+        let x = inner.x + inner.width - 1;
+        let thumb = ((height * height) / total).max(1);
+        let start = off * (height - thumb) / (total - height);
+        for dy in 0..height {
+            let y = inner.y + dy as u16;
+            let cell = f
+                .buffer_mut()
+                .cell_mut((x, y))
+                .unwrap_or_else(|| unreachable!("scrollbar column is inside the rendered buffer"));
+            if dy >= start && dy < start + thumb {
+                cell.set_symbol("▐")
+                    .set_style(Style::default().fg(theme::OVERLAY1));
+            } else {
+                cell.set_symbol("░")
+                    .set_style(Style::default().fg(theme::SURFACE2));
+            }
+        }
+    }
+    inner.height
 }
 
 /// The Frontier launch picker modal: the row id in the title, agent dropdown

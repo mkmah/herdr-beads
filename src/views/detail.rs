@@ -466,9 +466,10 @@ fn render_scroll_para(
 
 /// Cumulative wrapped-row offset of each logical line at `width`: `tops[i]` is
 /// the wrapped row where line `i` begins (its top screen row before scroll).
-/// Shared by the focus ring (`apply_link_focus`) and the click hit-rect mapper
-/// (`record_zoom_hits`) so both reason about word-wrap identically.
-fn wrapped_tops(lines: &[Line<'_>], width: usize) -> Vec<usize> {
+/// Shared by the focus ring (`apply_link_focus`), the click hit-rect mapper
+/// (`record_zoom_hits`), and the create/edit form's auto-scroll so all of them
+/// reason about word-wrap identically.
+pub(crate) fn wrapped_tops(lines: &[Line<'_>], width: usize) -> Vec<usize> {
     let mut tops = Vec::with_capacity(lines.len());
     let mut cum = 0usize;
     for line in lines {
@@ -484,7 +485,7 @@ fn wrapped_tops(lines: &[Line<'_>], width: usize) -> Vec<usize> {
 /// overflow). The exact count is what drives the overflow flag, the End
 /// clamp, and the scrollbar thumb; a ±1 skew on exotic wide-char content only
 /// shows as one blank row at worst.
-fn wrapped_row_count(lines: &[Line<'_>], width: usize) -> usize {
+pub(crate) fn wrapped_row_count(lines: &[Line<'_>], width: usize) -> usize {
     if width < 1 {
         return 0;
     }

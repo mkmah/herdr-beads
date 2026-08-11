@@ -3,7 +3,9 @@
 use crate::app::App;
 use crate::input::InputKind;
 use crate::model::{Context, Focus, Surface};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 
 /// The status-bar footer for the current surface: the 5-9 keys valid right
@@ -179,8 +181,20 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                 }
             }
         }
-        MouseEventKind::ScrollDown => app.wheel_detail(1, ev.column, ev.row),
-        MouseEventKind::ScrollUp => app.wheel_detail(-1, ev.column, ev.row),
+        MouseEventKind::ScrollDown => {
+            if app.create_form.is_some() {
+                app.form_scroll_by(3);
+            } else {
+                app.wheel_detail(1, ev.column, ev.row);
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if app.create_form.is_some() {
+                app.form_scroll_by(-3);
+            } else {
+                app.wheel_detail(-1, ev.column, ev.row);
+            }
+        }
         _ => {}
     }
 }
@@ -231,6 +245,16 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::Left => f.left(),
             KeyCode::Right => f.right(),
             KeyCode::Backspace => f.backspace(),
+            KeyCode::PageDown => app.form_scroll_pg(1),
+            KeyCode::PageUp => app.form_scroll_pg(-1),
+            KeyCode::Home => app.form_scroll_top(),
+            KeyCode::End => app.form_scroll_end(),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.form_scroll_by(3)
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.form_scroll_by(-3)
+            }
             KeyCode::Char(c) => f.input_char(c),
             _ => {}
         }
@@ -537,7 +561,10 @@ mod tests {
         assert!(keys.contains(&"C"), "done/blocked is a frontier key");
         assert!(!keys.contains(&"Shift+K"), "no List⇄Kanban in frontier");
         assert!(!keys.contains(&"v"), "move mode is board-only");
-        assert!(!keys.contains(&"a"), "create is a door (:create / c menu), not a key");
+        assert!(
+            !keys.contains(&"a"),
+            "create is a door (:create / c menu), not a key"
+        );
         assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 

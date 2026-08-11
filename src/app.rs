@@ -59,6 +59,8 @@ pub struct Hits {
     /// The side stack's rect (when it rendered at all); used to route the
     /// mouse wheel to the stack when hovered.
     pub side_rect: Option<Rect>,
+    /// The create/edit form's inner content height; the page-step for PgUp/PgDn.
+    pub form_height: u16,
 }
 
 impl Hits {
@@ -74,6 +76,7 @@ impl Hits {
         self.side_rect = None;
         self.zoom_copy = None;
         self.zoom_links.clear();
+        self.form_height = 0;
     }
 }
 
@@ -128,7 +131,9 @@ pub struct Toast {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
     Claim,
-    Close { reason: String },
+    Close {
+        reason: String,
+    },
     Priority(u8),
     Status(String),
     Note,
@@ -319,7 +324,9 @@ impl App {
                 if self.scope == Scope::Global
                     && (first.contains("shared-server") || first.contains("--global"))
                 {
-                    self.show_error("global needs a shared-server bd DB (not configured) - g = repo");
+                    self.show_error(
+                        "global needs a shared-server bd DB (not configured) - g = repo",
+                    );
                 } else {
                     self.show_error(format!(
                         "bd: {}",
@@ -793,7 +800,10 @@ impl App {
             return;
         }
         if let Some(id) = self.selected.clone() {
-            self.action_menu = Some(ActionMenu { bead: id, cursor: 0 });
+            self.action_menu = Some(ActionMenu {
+                bead: id,
+                cursor: 0,
+            });
         }
     }
 
@@ -1364,6 +1374,38 @@ impl App {
     pub fn scroll_zoom_end(&mut self) {
         self.zoom_scroll = usize::MAX;
         self.zoom_link_focus = None;
+    }
+
+    // -------------------------------------------------------- create-form scroll
+
+    /// Page the create/edit form's scroll by its rendered inner height.
+    pub fn form_scroll_pg(&mut self, dir: i32) {
+        let page = if self.hits.form_height > 0 {
+            self.hits.form_height as isize
+        } else {
+            12 // default page before the form has drawn once
+        };
+        self.form_scroll_by(dir as isize * page);
+    }
+
+    /// Nudge the form's scroll (PgUp/PgDn step a page, Ctrl+U/D and the mouse
+    /// wheel step smaller amounts). The exact max is clamped in render.
+    pub fn form_scroll_by(&mut self, delta: isize) {
+        if let Some(f) = self.create_form.as_mut() {
+            f.scroll = f.scroll.saturating_add_signed(delta);
+        }
+    }
+
+    pub fn form_scroll_top(&mut self) {
+        if let Some(f) = self.create_form.as_mut() {
+            f.scroll = 0;
+        }
+    }
+
+    pub fn form_scroll_end(&mut self) {
+        if let Some(f) = self.create_form.as_mut() {
+            f.scroll = usize::MAX;
+        }
     }
 
     // -------------------------------------------------------- detail interact
@@ -2110,7 +2152,9 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.dispatch_command("frobnicate");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown command")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("unknown command")),
             "unknown verb raises an error toast, got: {:?}",
             app.error_toast
         );
@@ -2125,7 +2169,9 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.dispatch_command("close");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("close needs a reason")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("close needs a reason")),
             "got: {:?}",
             app.error_toast
         );
@@ -2133,7 +2179,9 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.dispatch_command("priority 9");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("priority must be 0-4")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("priority must be 0-4")),
             "got: {:?}",
             app.error_toast
         );
@@ -2141,7 +2189,9 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.dispatch_command("status bogus");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown status")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("unknown status")),
             "got: {:?}",
             app.error_toast
         );
@@ -2149,7 +2199,9 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.dispatch_command("status closed");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains(":close")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains(":close")),
             "closed goes through :close <reason>, got: {:?}",
             app.error_toast
         );
@@ -2176,7 +2228,9 @@ mod tests {
         let mut app = command_app(None);
         app.dispatch_command("claim");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg == "no selected bead"),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg == "no selected bead"),
             "got: {:?}",
             app.error_toast
         );
@@ -2235,7 +2289,9 @@ mod tests {
         let mut app = command_app(None);
         app.dispatch_command("edit");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg == "no selected bead"),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg == "no selected bead"),
             ":edit needs a bead to prefill, got: {:?}",
             app.error_toast
         );
@@ -2258,8 +2314,14 @@ mod tests {
         let mut app = menu_app("a");
         app.menu_step(create_idx as i32);
         handle_key(&mut app, key(KeyCode::Enter));
-        assert!(app.action_menu.is_none(), "menu closes when the action runs");
-        let f = app.create_form.as_ref().expect("create opens from the menu");
+        assert!(
+            app.action_menu.is_none(),
+            "menu closes when the action runs"
+        );
+        let f = app
+            .create_form
+            .as_ref()
+            .expect("create opens from the menu");
         assert!(f.edit_id.is_none(), "menu create is a new bead");
         // Edit prefills the selected bead.
         let mut app = menu_app("a");
@@ -2304,7 +2366,10 @@ mod tests {
         // (the validation seam — no bd create runs) and keeps the flow open.
         app.submit_create_form();
         assert!(app.create_form.is_some(), "empty title keeps the flow open");
-        assert!(app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")));
+        assert!(app
+            .error_toast
+            .as_ref()
+            .is_some_and(|t| t.msg.contains("title required")));
         // Fill the title and the same Enter now dispatches the create.
         let f = app.create_form.as_mut().unwrap();
         f.title = "New task".into();
@@ -2326,11 +2391,66 @@ mod tests {
             "an empty title must keep the flow open"
         );
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("title required")),
             "got: {:?}",
             app.error_toast
         );
         assert_eq!(app.beads.len(), 2, "nothing was created");
+    }
+
+    #[test]
+    fn a_long_description_scrolls_in_the_form_and_keeps_the_caret_visible() {
+        use crate::form::F_DESC;
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        let f = app.create_form.as_mut().unwrap();
+        f.field = F_DESC;
+        f.description = "word ".repeat(400); // far more than a small box can show
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let f = app.create_form.as_ref().unwrap();
+        assert!(
+            f.scroll > 0,
+            "the long description must scroll the form, scroll={}",
+            f.scroll
+        );
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains('█'), "the field caret must stay visible");
+    }
+
+    #[test]
+    fn form_scroll_keys_page_end_and_home_the_long_description() {
+        use crate::form::F_DESC;
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        let f = app.create_form.as_mut().unwrap();
+        f.field = F_DESC;
+        f.description = "word ".repeat(400);
+        // End jumps the scroll to the max (clamped at render); Home resets.
+        handle_key(&mut app, key(KeyCode::End));
+        assert_eq!(app.create_form.as_ref().unwrap().scroll, usize::MAX);
+        handle_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.create_form.as_ref().unwrap().scroll, 0);
+        // PgDn pages down from the top; PgUp returns to the top.
+        handle_key(&mut app, key(KeyCode::PageDown));
+        let scrolled = app.create_form.as_ref().unwrap().scroll;
+        assert!(scrolled > 0, "PgDn must scroll the form, scroll={scrolled}");
+        handle_key(&mut app, key(KeyCode::PageUp));
+        assert_eq!(
+            app.create_form.as_ref().unwrap().scroll,
+            0,
+            "PgUp returns to the top"
+        );
     }
 
     #[test]
@@ -2365,7 +2485,9 @@ mod tests {
             "an emptied title must keep the edit flow open"
         );
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("title required")),
             "got: {:?}",
             app.error_toast
         );
@@ -2373,7 +2495,7 @@ mod tests {
     }
 
     #[test]
-    fn create_form_renders_compact_and_centered_leaving_the_board_visible() {
+    fn create_form_renders_large_and_centered_leaving_the_shell_edges() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut app = command_app(Some("a"));
         app.dispatch_command("create");
@@ -2398,8 +2520,8 @@ mod tests {
             assert!(text.contains(want), "create form missing {want}");
         }
         // ...and the shell stays visible around it: the top activity bar and
-        // the bottom status bar still render, and a board bead row (title-a)
-        // sits above the centered box, so the flow is not full-screen.
+        // the bottom status bar still render, so the flow is not full-screen
+        // even though the box now fills ~84% of the height.
         let top: String = term
             .backend()
             .buffer()
@@ -2411,10 +2533,6 @@ mod tests {
         assert!(
             top.contains("Board · List"),
             "activity bar must stay visible, got: {top:?}"
-        );
-        assert!(
-            text.contains("title-a"),
-            "a board row must stay visible behind the form"
         );
         let bottom: String = term
             .backend()
@@ -2489,14 +2607,18 @@ mod tests {
         let mut app = command_app(Some("a"));
         app.apply_status_input("a", "closed");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains(":close")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains(":close")),
             "got: {:?}",
             app.error_toast
         );
         let mut app = command_app(Some("a"));
         app.apply_status_input("a", "nope");
         assert!(
-            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown status")),
+            app.error_toast
+                .as_ref()
+                .is_some_and(|t| t.msg.contains("unknown status")),
             "got: {:?}",
             app.error_toast
         );
@@ -2522,10 +2644,7 @@ mod tests {
         assert_eq!(app.status_msg, "", "the status line stays clean");
         // Any key clears the toast early — and still dispatches underneath.
         handle_key(&mut app, key(KeyCode::Char('j')));
-        assert!(
-            app.error_toast.is_none(),
-            "any key dismisses the toast"
-        );
+        assert!(app.error_toast.is_none(), "any key dismisses the toast");
         assert_ne!(app.selected.as_deref(), Some("a"), "the key still acted");
     }
 
@@ -2795,7 +2914,10 @@ mod tests {
         assert_eq!(app.focus, before_focus);
         assert_eq!(app.filter, before_filter, "board filter untouched");
         assert_eq!(app.collapsed, before_collapsed);
-        assert!(app.create_form.is_none(), "the doors must not open a form under the zoom");
+        assert!(
+            app.create_form.is_none(),
+            "the doors must not open a form under the zoom"
+        );
         assert!(app.action_menu.is_none(), "c must not open a menu");
         assert!(app.input.is_none(), ": must not open the command bar");
         assert!(!app.should_quit, "q-quit stays out of the inert set");
