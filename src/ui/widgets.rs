@@ -1,10 +1,11 @@
-//! Shared UI helpers: activity bar, status bar, input prompt, help overlay.
+//! Shared UI helpers: activity bar, side stack, status bar, input prompt,
+//! help overlay.
 
 use crate::app::{App, Hits};
 use crate::config::{Config, Surface};
 use crate::form::CreateForm;
 use crate::keys::help_lines;
-use crate::model::{status_label, View};
+use crate::model::{status_label, Context, DisplayMode, Focus};
 use crate::ui::theme;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -42,31 +43,27 @@ pub fn truncate_soft(s: &str, w: usize) -> String {
     }
 }
 
-/// The activity bar: [List] [Table] [Kanban]  + scope + counts + move badge.
-/// Records tab rects into `app.hits.tabs` for mouse switching.
+/// The activity bar: active context + display mode on the left, scope/counts
+/// on the right. The context navigation surface is the side stack, not tabs.
 pub fn render_activity_bar(f: &mut Frame, area: Rect, app: &mut App) {
     let mut spans: Vec<Span> = Vec::new();
-    let mut x = area.x + 1;
     spans.push(Span::styled(" ", Style::default()));
 
-    for v in View::ALL {
-        let label = format!(" {} ", v.title());
-        let w = label.chars().count() as u16;
-        let style = if v == app.view {
-            Style::default()
-                .fg(theme::BASE)
-                .bg(theme::MAUVE)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::SUBTEXT).bg(Color::Reset)
-        };
-        app.hits.tabs.push((v, Rect::new(x, area.y, w, 1)));
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
-        x += w + 1;
-    }
+    let name = match (app.context, app.display) {
+        (Context::Board, DisplayMode::Kanban) => "Board · Kanban",
+        (Context::Board, _) => "Board · List",
+        (Context::Frontier, _) => "Frontier",
+        (Context::Maps, _) => "Maps",
+    };
+    spans.push(Span::styled(
+        format!(" {name} "),
+        Style::default()
+            .fg(theme::BASE)
+            .bg(theme::MAUVE)
+            .add_modifier(Modifier::BOLD),
+    ));
 
-    // right side: scope, count, move-mode
+    // right side: scope, count, filter, focus
     let mut right = format!("  scope:{}", app.scope.label());
     if app.show_closed {
         right.push_str(" +closed");
@@ -74,29 +71,57 @@ pub fn render_activity_bar(f: &mut Frame, area: Rect, app: &mut App) {
     if !app.filter.is_empty() {
         right.push_str(&format!("  /{}", app.filter));
     }
+    right.push_str(if app.focus == Focus::Side {
+        "  [side-stack]"
+    } else {
+        ""
+    });
     spans.push(Span::styled(right, Style::default().fg(theme::OVERLAY1)));
-
-    if app.move_mode {
-        spans.push(Span::styled(
-            "  MOVE ",
-            Style::default()
-                .fg(theme::BASE)
-                .bg(theme::PEACH)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
 
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Reset));
     f.render_widget(bar, area);
 }
 
+/// The persistent side stack: the three contexts (Board / Frontier / Maps),
+/// the active one highlighted, the focused one marked. Records each context's
+/// rect into `hits.contexts` for mouse switching.
+pub fn render_side_stack(f: &mut Frame, area: Rect, app: &mut App) {
+    let w = area.width as usize;
+    for (y, c) in (area.y..area.y + area.height).zip(Context::ALL) {
+        let active = c == app.context;
+        let focused = active && app.focus == Focus::Side;
+        let marker = if active { "▸" } else { " " };
+        let title = format!("{marker} {}", c.title());
+        let style = if active {
+            Style::default()
+                .fg(if focused { theme::TEXT } else { theme::SUBTEXT })
+                .bg(theme::SURFACE1)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::OVERLAY0).bg(Color::Reset)
+        };
+        let rect = Rect::new(area.x, y, w as u16, 1);
+        f.buffer_mut().set_stringn(rect.x, rect.y, title, w, style);
+        app.hits.contexts.push((c, rect));
+    }
+    // Faint scope line below the context rows when there is room.
+    if area.height >= 5 {
+        let rect = Rect::new(area.x, area.y + 4, w as u16, 1);
+        f.buffer_mut().set_stringn(
+            rect.x,
+            rect.y,
+            format!("  {}", app.scope.label()),
+            w,
+            Style::default().fg(theme::OVERLAY0),
+        );
+    }
+}
+
 pub fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
-    let hint = if app.move_mode {
-        "MOVE: h/l retag · v/Esc exit"
-    } else if app.view == View::Frontier {
-        "Space / L launch · j/k move · h fold · Enter detail · C done/blocked · ? help"
+    let hint = if app.context == Context::Frontier {
+        "Space / L launch · j/k move · Enter detail · C done/blocked · ? help"
     } else {
-        "K view · j/k move · v move-mode · c claim · x close · a new · / filter · g scope · ? help"
+        "Tab focus · j/k move · Shift+K list/kanban · c claim · x close · a new · / filter · ? help"
     };
     let left = Span::styled(
         format!(" {} ", app.status_msg),

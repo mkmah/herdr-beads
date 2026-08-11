@@ -1,4 +1,5 @@
-//! herdr-beads - a beads (bd) board for herdr: List / Table / Kanban over your
+//! herdr-beads - a beads (bd) board for herdr: a side stack of contexts
+//! (Board / Frontier / Maps) over your issues.
 //! bd issues, docked as a side panel or floating as a popup.
 
 mod app;

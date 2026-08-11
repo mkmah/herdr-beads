@@ -222,7 +222,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 mod tests {
     use super::*;
     use crate::app::App;
-    use crate::model::{Mode, Scope, View};
+    use crate::model::{Context, Mode, Scope};
     use ratatui::{backend::TestBackend, Terminal};
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/frontier.json");
@@ -230,7 +230,7 @@ mod tests {
     fn frontier_app() -> App {
         let mut app = App::base(Mode::Popup, Scope::Repo);
         app.beads = crate::bd::parse_list(FIXTURE).unwrap();
-        app.view = View::Frontier;
+        app.context = Context::Frontier;
         app
     }
 
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn empty_state_shows_when_there_are_no_ready_beads() {
         let mut app = App::base(Mode::Popup, Scope::Repo);
-        app.view = View::Frontier;
+        app.context = Context::Frontier;
         let text = render_text(&mut app);
         assert!(text.contains("no ready beads"));
     }

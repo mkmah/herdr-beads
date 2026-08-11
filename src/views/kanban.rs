@@ -1,5 +1,5 @@
-//! Kanban: one column per status, cards sorted by priority. `v` then h/l retags
-//! a card to the adjacent column via `bd update --status`.
+//! Kanban: one column per status, cards sorted by priority. h/l moves the
+//! selection across columns (the board keeps its horizontal axis only here).
 
 use crate::app::App;
 use crate::model::status_label;

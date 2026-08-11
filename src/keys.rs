@@ -2,20 +2,18 @@
 
 use crate::app::App;
 use crate::input::InputKind;
-use crate::model::View;
+use crate::model::{Context, Focus};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 pub fn help_lines() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("K / Tab", "cycle view (List / Table / Kanban / Frontier)"),
-        ("j k ↑ ↓", "move selection"),
-        (
-            "h l ← →",
-            "kanban: column · list: collapse/expand · frontier: fold map's children",
-        ),
-        ("1-9", "jump to status group N (not in Frontier)"),
-        ("[ ]", "jump to prev / next status group (not in Frontier)"),
+        ("Tab", "move focus: side stack ⇄ main board"),
+        ("j k ↑ ↓", "move selection (side: context · main: row)"),
+        ("h l ← →", "kanban: column · frontier: fold a map"),
+        ("Shift+K", "board: toggle list ⇄ kanban"),
+        ("1-9", "jump to status group N (Board only)"),
+        ("[ ]", "jump to prev / next status group (Board only)"),
         ("Enter", "open detail"),
         ("f / ⏎", "detail modal: focus next linked bead / jump to it"),
         ("Space / L", "frontier: open the launch picker"),
@@ -24,7 +22,6 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
             "in the launch picker: launch focused / keep the board (Esc cancels)",
         ),
         ("d", "toggle detail pane / modal"),
-        ("v", "move mode: then h/l retags status"),
         ("c", "claim (in_progress + assign you)"),
         ("x", "close (prompts for reason)"),
         ("p", "set priority (0-4)"),
@@ -38,10 +35,9 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("s", "set status (then pick 1-9)"),
         ("(in Detail modal)", "c/x/p/s/n/m/e act on the shown bead"),
         ("F", "focus: show only this status group"),
-        ("o", "table: cycle sort (status/priority/changed)"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
-        ("C", "toggle closed (Frontier: local done/blocked section)"),
+        ("C", "toggle closed (Board · Frontier: local done/blocked section)"),
         ("r", "refresh from bd"),
         ("f", "zoom pane fullscreen (toggle)"),
         ("? ", "this help"),
@@ -112,11 +108,12 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                         }
                     }
                 }
-                return; // the picker modal swallows row/tab clicks
+                return; // the picker modal swallows row/context clicks
             }
-            for (v, r) in app.hits.tabs.clone() {
+            for (c, r) in app.hits.contexts.clone() {
                 if hit(&r, ev.column, ev.row) {
-                    app.set_view(v);
+                    app.set_context(c);
+                    app.set_focus(Focus::Main);
                     return;
                 }
             }
@@ -298,39 +295,17 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             // (The Detail modal's Esc is handled by the modal branch above.)
             if !app.filter.is_empty() {
                 app.clear_filter();
-            } else if app.move_mode {
-                app.move_mode = false;
             } else if app.show_detail {
                 app.show_detail = false;
             }
         }
         KeyCode::Char('?') => app.show_help = true,
 
-        KeyCode::Char('K') | KeyCode::Tab => {
-            let v = app.view.next();
-            app.set_view(v);
-        }
-        KeyCode::BackTab => {
-            let v = app.view.prev();
-            app.set_view(v);
-        }
-
+        KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Char('j') | KeyCode::Down => app.nav_vert(1),
         KeyCode::Char('k') | KeyCode::Up => app.nav_vert(-1),
-        KeyCode::Char('h') | KeyCode::Left => {
-            if app.move_mode {
-                app.retag(-1);
-            } else {
-                app.nav_horiz(-1);
-            }
-        }
-        KeyCode::Char('l') | KeyCode::Right => {
-            if app.move_mode {
-                app.retag(1);
-            } else {
-                app.nav_horiz(1);
-            }
-        }
+        KeyCode::Char('h') | KeyCode::Left => app.nav_horiz(-1),
+        KeyCode::Char('l') | KeyCode::Right => app.nav_horiz(1),
         KeyCode::Home => app.nav_vert(i32::MIN / 2),
         KeyCode::Char('G') | KeyCode::End => app.nav_vert(i32::MAX / 2),
 
@@ -341,10 +316,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('[') => app.jump_group_rel(-1),
         KeyCode::Char(']') => app.jump_group_rel(1),
 
-        KeyCode::Enter => app.open_detail(),
+        KeyCode::Enter => {
+            if app.focus == Focus::Side {
+                // Enter on the side stack drops into that context's main view.
+                app.set_focus(Focus::Main);
+            } else {
+                app.open_detail();
+            }
+        }
         KeyCode::Char('d') => app.toggle_detail(),
 
-        KeyCode::Char('v') => app.move_mode = !app.move_mode,
+        // Shift+K toggles the Board display mode (List ⇄ Kanban).
+        KeyCode::Char('K') => app.toggle_display(),
         KeyCode::Char('c') => app.claim_selected(),
         KeyCode::Char('x') => {
             if let Some(id) = sel {
@@ -374,17 +357,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('F') => app.focus_status(),
-        KeyCode::Char('o') => {
-            if app.view == View::Table {
-                app.sort = app.sort.next();
-                app.status_msg = format!("sort: {}", app.sort.label());
-            }
-        }
 
         KeyCode::Char('/') => app.open_input(InputKind::Filter),
         KeyCode::Char('g') => app.toggle_scope(),
         KeyCode::Char('C') => {
-            if app.view == View::Frontier {
+            if app.context == Context::Frontier {
                 // Frontier-local done/blocked section; never the global toggle.
                 app.toggle_frontier_done();
             } else {

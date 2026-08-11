@@ -1,15 +1,16 @@
 //! View renderers. `render_lines` is the shared vertical renderer: it draws a
 //! prebuilt list of lines with per-row mouse hit rects, keeps the selection in
-//! view via scroll, and paints a selection/move-mode highlight bar.
+//! view via scroll, and paints a selection highlight bar.
 
 pub mod detail;
 pub mod frontier;
 pub mod kanban;
 pub mod list;
+pub mod maps;
 pub mod markdown;
-pub mod table;
 
 use crate::app::App;
+use crate::model::Focus;
 use crate::ui::theme;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -46,10 +47,12 @@ pub fn render_lines(
         .style(Style::default().bg(Color::Reset));
     f.render_widget(para, area);
 
-    let hl_bg = if app.move_mode {
-        theme::SURFACE2
-    } else {
+    // A dimmer highlight while the side stack owns the keyboard, so the main
+    // view's selection reads as backgrounded.
+    let hl_bg = if app.focus == Focus::Main {
         theme::SURFACE1
+    } else {
+        theme::SURFACE2
     };
     for (i, id) in ids.iter().enumerate() {
         if i < offset || i >= offset + h {

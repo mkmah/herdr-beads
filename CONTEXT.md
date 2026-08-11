@@ -38,6 +38,28 @@ The bead this bead belongs to, carried on the `parent-child` dependency edge.
 Shown in the Detail panel as the "Parent" section.
 _Avoid_: epic, umbrella
 
+### Board model
+
+**Context**:
+A navigation surface selectable from the side stack (Board, Frontier, Maps)
+whose selection drives the large main view. Only one is active at a time.
+_Avoid_: tab, mode, view
+
+**Home screen**:
+The default Board context — the status-grouped bead listing with foldable
+group headings and a priority chip per row.
+_Avoid_: list view, main board
+
+**Display mode**:
+How a Context renders its data. The Board context has a list display mode
+(default) and a Kanban display mode (statuses as columns).
+_Avoid_: view
+
+**Zoom**:
+Screen-mode view showing a single bead's Detail full-screen, reached with
+`z`/Enter from a board row; the only place a bead's rich detail is shown.
+_Avoid_: modal, detail view
+
 ### Detail-panel content
 
 _Timestamps_: `created_at`, `updated_at`, `closed_at` are UTC; the Detail panel

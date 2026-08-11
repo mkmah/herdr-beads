@@ -1,6 +1,7 @@
-//! View-independent state: the three views, the scope (repo vs global), the
-//! launch mode (docked vs floating popup), the table sort key, and the bd
-//! status vocabulary that drives kanban columns and list groups.
+//! View-independent state: the side-stack contexts, the Board display modes,
+//! the shell focus (side stack vs main view), the scope (repo vs global), the
+//! launch mode (docked vs floating popup), and the bd status vocabulary that
+//! drives the Board list groups and Kanban columns.
 
 /// The status columns/groups, in board order. Mirrors bd 1.1.0 built-ins.
 /// Unknown/custom statuses are appended after these at render time.
@@ -57,44 +58,85 @@ pub fn status_rank(status: &str) -> usize {
         .unwrap_or(STATUS_ORDER.len())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    List,
-    Table,
-    Kanban,
-    /// The frontier index (maps → frontier children → other ready → done/
-    /// blocked), rendered from the same loaded beads as the other views.
+/// The shell's navigation surfaces, selectable from the persistent side stack.
+/// Only one is active at a time; its selection drives the large main view.
+/// Board is the home screen (its status-grouped list is what the app opens
+/// into). Frontier and Maps are wayfinder surfaces that a plain bd user never
+/// has to select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    Board,
     Frontier,
+    /// The wayfinder map index: only the `Kind::Map` rows of the frontier
+    /// derivation.
+    Maps,
 }
 
-impl View {
-    pub const ALL: [View; 4] = [View::List, View::Table, View::Kanban, View::Frontier];
+impl Context {
+    /// The stack order, top to bottom: Board (home) → Frontier → Maps.
+    pub const ALL: [Context; 3] = [Context::Board, Context::Frontier, Context::Maps];
 
     pub fn title(self) -> &'static str {
         match self {
-            View::List => "List",
-            View::Table => "Table",
-            View::Kanban => "Kanban",
-            View::Frontier => "Frontier",
+            Context::Board => "Board",
+            Context::Frontier => "Frontier",
+            Context::Maps => "Maps",
         }
     }
+}
 
-    pub fn next(self) -> View {
-        match self {
-            View::List => View::Table,
-            View::Table => View::Kanban,
-            View::Kanban => View::Frontier,
-            View::Frontier => View::List,
-        }
+/// How a Context renders its data. Only the Board context carries display
+/// modes today; Frontier and Maps always render their list rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    List,
+    Kanban,
+}
+
+/// Which surface owns the keyboard's j/k movement: the side stack (its
+/// selection is the active context) or the large main view (its selection is
+/// a bead row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Side,
+    Main,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stack_orders_board_frontier_then_maps() {
+        assert_eq!(Context::ALL.len(), 3);
+        assert_eq!(Context::ALL[0], Context::Board);
+        assert_eq!(Context::ALL[1], Context::Frontier);
+        assert_eq!(Context::ALL[2], Context::Maps);
+        assert_eq!(Context::Board.title(), "Board");
+        assert_eq!(Context::Frontier.title(), "Frontier");
+        assert_eq!(Context::Maps.title(), "Maps");
     }
 
-    pub fn prev(self) -> View {
-        match self {
-            View::List => View::Frontier,
-            View::Table => View::List,
-            View::Kanban => View::Table,
-            View::Frontier => View::Kanban,
-        }
+    #[test]
+    fn both_launch_modes_open_on_the_board_home_context() {
+        assert_eq!(Mode::Dock.default_context(), Context::Board);
+        assert_eq!(Mode::Popup.default_context(), Context::Board);
+    }
+}
+
+/// How the board was launched: a narrow docked side panel, or a wide floating
+/// popup. Affects the default view and layout density only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Dock,
+    Popup,
+}
+
+impl Mode {
+    /// Both launch modes open into the Board home context (its List display
+    /// mode renders the status-grouped home screen).
+    pub fn default_context(self) -> Context {
+        Context::Board
     }
 }
 
@@ -116,66 +158,6 @@ impl Scope {
         match self {
             Scope::Repo => Scope::Global,
             Scope::Global => Scope::Repo,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn view_cycles_through_all_four_views() {
-        assert_eq!(View::ALL.len(), 4);
-        // BackTab wraps through Frontier in reverse.
-        assert_eq!(View::List.prev(), View::Frontier);
-        assert_eq!(View::Frontier.prev(), View::Kanban);
-        assert_eq!(View::Kanban.prev(), View::Table);
-        assert_eq!(View::Table.prev(), View::List);
-        // Tab reaches every view then wraps.
-        assert_eq!(View::Frontier.next(), View::List);
-        assert_eq!(View::Kanban.next(), View::Frontier);
-    }
-}
-
-/// How the board was launched: a narrow docked side panel, or a wide floating
-/// popup. Affects the default view and layout density only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Dock,
-    Popup,
-}
-
-impl Mode {
-    pub fn default_view(self) -> View {
-        match self {
-            Mode::Dock => View::List,
-            Mode::Popup => View::Kanban,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortKey {
-    Status,
-    Priority,
-    Changed,
-}
-
-impl SortKey {
-    pub fn label(self) -> &'static str {
-        match self {
-            SortKey::Status => "status",
-            SortKey::Priority => "priority",
-            SortKey::Changed => "changed",
-        }
-    }
-
-    pub fn next(self) -> SortKey {
-        match self {
-            SortKey::Status => SortKey::Priority,
-            SortKey::Priority => SortKey::Changed,
-            SortKey::Changed => SortKey::Status,
         }
     }
 }

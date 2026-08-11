@@ -9,7 +9,7 @@ use crate::frontier::{self, Kind};
 use crate::input::{Input, InputKind};
 use crate::launch::LaunchPicker;
 use crate::launcher;
-use crate::model::{status_rank, Mode, Scope, SortKey, View, STATUS_ORDER};
+use crate::model::{Context, DisplayMode, Focus, Mode, Scope, STATUS_ORDER};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 
@@ -25,7 +25,9 @@ pub struct LaunchPending {
 /// Rects used during render for mouse hit-testing.
 #[derive(Default)]
 pub struct Hits {
-    pub tabs: Vec<(View, Rect)>,
+    /// The side-stack context rows (context, rect); clicking one switches to
+    /// that context.
+    pub contexts: Vec<(Context, Rect)>,
     pub rows: Vec<(String, Rect)>,
     /// The launch picker's [Copy] footer button.
     pub copy_button: Option<Rect>,
@@ -51,11 +53,14 @@ pub struct Hits {
     /// the Detail modal, with the bead id it jumps to. Recorded during render
     /// so Enter/click can target them (see app::jump_to_link).
     pub detail_links: Vec<(String, Rect)>,
+    /// The side stack's rect (when it rendered at all); used to route the
+    /// mouse wheel to the stack when hovered.
+    pub side_rect: Option<Rect>,
 }
 
 impl Hits {
     pub fn clear(&mut self) {
-        self.tabs.clear();
+        self.contexts.clear();
         self.rows.clear();
         self.copy_button = None;
         self.surface_chips.clear();
@@ -64,6 +69,7 @@ impl Hits {
         self.detail_rect = None;
         self.modal_rect = None;
         self.modal_height = 0;
+        self.side_rect = None;
         self.detail_copy = None;
         self.detail_links.clear();
     }
@@ -76,24 +82,34 @@ pub struct App {
     /// Effective launch config from .beads/herdr-beads.toml (defaults when
     /// absent). Read once at startup; consumed by the Frontier launch picker.
     pub config: Config,
-    pub view: View,
+    /// The active side-stack context; drives the main view. Board is the
+    /// default home context (List display mode = the status-grouped board).
+    pub context: Context,
+    /// How the Board context renders its data (List home screen / Kanban
+    /// columns). Irrelevant to Frontier and Maps, which always render lists.
+    pub display: DisplayMode,
+    /// Which surface owns j/k movement: the side stack or the main view.
+    pub focus: Focus,
     pub beads: Vec<Bead>,
     /// Beads bd currently reports as blocked (open but with an active blocker).
     /// They render in the `blocked` group even though their stored status is
     /// `open`.
     pub blocked: HashSet<String>,
+    /// The active context's selected bead. Each context remembers its own
+    /// selection in `selections`; `set_context` swaps them in and out.
     pub selected: Option<String>,
+    /// Per-context remembered selection, so switching to a context restores
+    /// where its cursor was (Board → Frontier → Board keeps its bead).
+    pub selections: HashMap<Context, Option<String>>,
     pub collapsed: HashSet<String>,
     pub show_closed: bool,
     /// Frontier-local view state, kept strictly apart from the app-global
-    /// `show_closed` / `collapsed` used by List/Table/Kanban:
+    /// `show_closed` / `collapsed` used by Board:
     ///   • `frontier_collapsed` — map ids whose frontier children are folded,
     ///   • `frontier_show_done` — a local show of the done/blocked fold.
     pub frontier_collapsed: HashSet<String>,
     pub frontier_show_done: bool,
-    pub sort: SortKey,
     pub filter: String,
-    pub move_mode: bool,
     pub show_detail: bool,
     pub detail_modal: bool,
     pub detail_cache: HashMap<String, Bead>,
@@ -140,17 +156,18 @@ impl App {
             mode,
             scope,
             config: Config::default(),
-            view: mode.default_view(),
+            context: mode.default_context(),
+            display: DisplayMode::List,
+            focus: Focus::Main,
             beads: Vec::new(),
             blocked: HashSet::new(),
             selected: None,
+            selections: HashMap::new(),
             collapsed: HashSet::new(),
             show_closed: false,
             frontier_collapsed: HashSet::new(),
             frontier_show_done: false,
-            sort: SortKey::Status,
             filter: String::new(),
-            move_mode: false,
             show_detail: mode == Mode::Popup,
             detail_modal: false,
             detail_cache: HashMap::new(),
@@ -290,30 +307,36 @@ impl App {
             .collect()
     }
 
-    /// Linear order for list/table navigation and selection resolution.
+    /// The wayfinder map rows for the Maps context: the pure frontier
+    /// derivation's `Kind::Map` rows. No new bd calls — built from the same
+    /// loaded beads as the rest of the board.
+    pub fn maps_rows(&self) -> Vec<frontier::Row> {
+        frontier::frontier_rows(&self.beads)
+            .into_iter()
+            .filter(|r| r.kind == Kind::Map)
+            .collect()
+    }
+
+    /// The map rows the Maps context renders, with the active text filter
+    /// applied (a hidden map just drops from the list).
+    pub fn maps_visible(&self) -> Vec<frontier::Row> {
+        self.maps_rows()
+            .into_iter()
+            .filter(|r| {
+                self.beads
+                    .iter()
+                    .find(|b| b.id == r.id)
+                    .is_some_and(|b| self.passes_filter(b))
+            })
+            .collect()
+    }
+
+    /// Linear order for navigation and selection resolution in the active
+    /// context. Board is grouped by status (collapsed groups omit members);
+    /// Frontier is the visible frontier index; Maps is the visible map rows.
     pub fn flat_order(&self) -> Vec<String> {
-        match self.view {
-            View::Table => {
-                let mut v: Vec<&Bead> = self.beads.iter().filter(|b| self.is_visible(b)).collect();
-                match self.sort {
-                    SortKey::Status => v.sort_by(|a, b| {
-                        status_rank(&a.status)
-                            .cmp(&status_rank(&b.status))
-                            .then_with(|| a.priority.cmp(&b.priority))
-                    }),
-                    SortKey::Priority => v.sort_by(|a, b| {
-                        a.priority
-                            .cmp(&b.priority)
-                            .then_with(|| b.updated_at.cmp(&a.updated_at))
-                    }),
-                    SortKey::Changed => v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
-                }
-                v.into_iter().map(|b| b.id.clone()).collect()
-            }
-            // Frontier: the visible frontier index is its own linear order.
-            View::Frontier => self.frontier_visible().into_iter().map(|r| r.id).collect(),
-            _ => {
-                // List/Kanban: grouped by status, collapsed groups omit members.
+        match self.context {
+            Context::Board => {
                 let mut out = Vec::new();
                 for s in self.board_statuses() {
                     if self.collapsed.contains(&s) {
@@ -323,6 +346,8 @@ impl App {
                 }
                 out
             }
+            Context::Frontier => self.frontier_visible().into_iter().map(|r| r.id).collect(),
+            Context::Maps => self.maps_visible().into_iter().map(|r| r.id).collect(),
         }
     }
 
@@ -386,8 +411,30 @@ impl App {
 
     // ---------------------------------------------------------- navigation
 
+    /// Move the side-stack context selection by `delta` (j/k). The active
+    /// context changes, driving the main view; each context keeps its own
+    /// selection via `set_context`.
+    pub fn step_context(&mut self, delta: i32) {
+        let n = Context::ALL.len() as i32;
+        let cur = Context::ALL
+            .iter()
+            .position(|c| *c == self.context)
+            .unwrap_or(0) as i32;
+        let ni = (cur + delta).rem_euclid(n) as usize;
+        let next = Context::ALL[ni];
+        if next != self.context {
+            self.set_context(next);
+        }
+    }
+
+    /// Move the selection within the focused surface: the context selection
+    /// while the side stack is focused, the bead selection otherwise.
     pub fn nav_vert(&mut self, delta: i32) {
-        if self.view == View::Kanban {
+        if self.focus == Focus::Side {
+            self.step_context(delta);
+            return;
+        }
+        if self.context == Context::Board && self.display == DisplayMode::Kanban {
             let cols = self.columns();
             let (ci, ri) = self
                 .selected
@@ -416,73 +463,66 @@ impl App {
         self.refresh_detail();
     }
 
+    /// Horizontal navigation within the main view: the Board's Kanban display
+    /// moves across columns (h/l), and the Frontier context folds/unfolds the
+    /// selected map's children. Only acts while the main view owns the keys —
+    /// with the side stack focused, h/l are a no-op (focus switching is Tab).
     pub fn nav_horiz(&mut self, dir: i32) {
-        match self.view {
-            View::Kanban => {
-                let cols = self.columns();
-                if cols.is_empty() {
-                    return;
-                }
-                let (ci, ri) = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| self.locate_kanban(id))
-                    .unwrap_or((0, 0));
-                let nci = (ci as i32 + dir).clamp(0, cols.len() as i32 - 1) as usize;
-                let (_s, ids) = &cols[nci];
-                if !ids.is_empty() {
-                    let nri = ri.min(ids.len() - 1);
-                    self.selected = Some(ids[nri].clone());
-                }
-                self.refresh_detail();
+        if self.focus != Focus::Main {
+            return;
+        }
+        if self.context == Context::Board && self.display == DisplayMode::Kanban {
+            let cols = self.columns();
+            if cols.is_empty() {
+                return;
             }
-            View::List => {
-                // Collapse (h) / expand (l) the selected bead's group.
-                if let Some(b) = self.selected_bead() {
-                    let s = b.status.clone();
-                    if dir < 0 {
-                        self.collapsed.insert(s);
-                        self.ensure_selected();
+            let (ci, ri) = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.locate_kanban(id))
+                .unwrap_or((0, 0));
+            let nci = (ci as i32 + dir).clamp(0, cols.len() as i32 - 1) as usize;
+            let (_s, ids) = &cols[nci];
+            if !ids.is_empty() {
+                let nri = ri.min(ids.len() - 1);
+                self.selected = Some(ids[nri].clone());
+            }
+            self.refresh_detail();
+            return;
+        }
+        if self.context == Context::Frontier {
+            // h folds the selected row's map (a map row folds itself; a child
+            // folds the map it sits under); l unfolds. Nothing folds for an
+            // other/closed row.
+            let Some(id) = self.selected.clone() else {
+                return;
+            };
+            let map_id: Option<String> = frontier::frontier_rows(&self.beads)
+                .iter()
+                .find(|r| r.id == id && (r.kind == Kind::Map || r.kind == Kind::Child))
+                .and_then(|r| {
+                    if r.kind == Kind::Map {
+                        Some(id.clone())
                     } else {
-                        self.collapsed.remove(&s);
+                        r.map.clone()
                     }
-                }
+                });
+            let Some(map_id) = map_id else { return };
+            if dir < 0 {
+                self.frontier_collapsed.insert(map_id);
+                self.status_msg = "frontier: map children folded".into();
+                self.ensure_selected();
+            } else {
+                self.frontier_collapsed.remove(&map_id);
+                self.status_msg = "frontier: map children shown".into();
             }
-            View::Table => {}
-            View::Frontier => {
-                // h folds the selected row's map (a map row folds itself; a
-                // child folds the map it sits under — the list's "fold the
-                // selected group" semantics); l unfolds. Nothing folds for an
-                // other/closed row.
-                let Some(id) = self.selected.clone() else {
-                    return;
-                };
-                let map_id: Option<String> = frontier::frontier_rows(&self.beads)
-                    .iter()
-                    .find(|r| r.id == id && (r.kind == Kind::Map || r.kind == Kind::Child))
-                    .and_then(|r| {
-                        if r.kind == Kind::Map {
-                            Some(id.clone())
-                        } else {
-                            r.map.clone()
-                        }
-                    });
-                let Some(map_id) = map_id else { return };
-                if dir < 0 {
-                    self.frontier_collapsed.insert(map_id);
-                    self.status_msg = "frontier: map children folded".into();
-                    self.ensure_selected();
-                } else {
-                    self.frontier_collapsed.remove(&map_id);
-                    self.status_msg = "frontier: map children shown".into();
-                }
-            }
+            self.refresh_detail();
         }
     }
 
     pub fn jump_group(&mut self, n: usize) {
-        if self.view == View::Frontier {
-            return; // status groups live in the other views; Frontier folds its own.
+        if self.context != Context::Board {
+            return; // status groups live in the Board context only.
         }
         let statuses = self.board_statuses();
         if let Some(s) = statuses.get(n) {
@@ -495,7 +535,7 @@ impl App {
 
     /// Jump to the first bead of the previous/next non-empty status group.
     pub fn jump_group_rel(&mut self, dir: i32) {
-        if self.view == View::Frontier {
+        if self.context != Context::Board {
             return;
         }
         let statuses = self.board_statuses();
@@ -558,33 +598,6 @@ impl App {
                     format!("zoom: {}", err.trim().chars().take(80).collect::<String>());
             }
             Err(e) => self.status_msg = format!("zoom: {e}"),
-        }
-    }
-
-    pub fn retag(&mut self, dir: i32) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
-            return;
-        };
-        let statuses = self.board_statuses();
-        let Some(idx) = statuses.iter().position(|s| *s == cur) else {
-            return;
-        };
-        let ni = (idx as i32 + dir).clamp(0, statuses.len() as i32 - 1) as usize;
-        if ni == idx {
-            return;
-        }
-        let target = statuses[ni].clone();
-        match bd::set_status(self.scope, &id, &target) {
-            Ok(()) => {
-                self.status_msg = format!("→ {target}");
-                self.reload();
-                self.selected = Some(id);
-                self.ensure_selected();
-            }
-            Err(e) => self.status_msg = format!("bd error: {e}"),
         }
     }
 
@@ -718,7 +731,7 @@ impl App {
     /// frontier shows as takeable work, not the folded done/blocked section —
     /// can be launched. The single source of "is this row launchable?".
     fn ready_launch_row(&self) -> Option<(String, bool)> {
-        if self.view != View::Frontier {
+        if self.context != Context::Frontier {
             return None;
         }
         let id = self.selected.as_ref()?;
@@ -921,8 +934,42 @@ impl App {
         self.ensure_selected();
     }
 
-    pub fn set_view(&mut self, v: View) {
-        self.view = v;
+    /// Switch the active context (from the side stack). Per-context selections
+    /// are preserved so each context returns where its cursor was.
+    pub fn set_context(&mut self, c: Context) {
+        if self.context == c {
+            return;
+        }
+        self.selections.insert(self.context, self.selected.clone());
+        self.context = c;
+        self.selected = self.selections.get(&c).cloned().flatten();
+        self.ensure_selected();
+        self.refresh_detail();
+    }
+
+    pub fn set_focus(&mut self, f: Focus) {
+        self.focus = f;
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.focus = if self.focus == Focus::Side {
+            Focus::Main
+        } else {
+            Focus::Side
+        };
+    }
+
+    /// Toggle the Board display mode between List and Kanban. No-op in the
+    /// Frontier and Maps contexts, which only render list rows.
+    pub fn toggle_display(&mut self) {
+        if self.context != Context::Board {
+            return;
+        }
+        self.display = if self.display == DisplayMode::List {
+            DisplayMode::Kanban
+        } else {
+            DisplayMode::List
+        };
         self.ensure_selected();
         self.refresh_detail();
     }
@@ -940,7 +987,7 @@ impl App {
     }
 
     pub fn toggle_detail(&mut self) {
-        if self.view == View::Kanban {
+        if self.context == Context::Board && self.display == DisplayMode::Kanban {
             self.detail_modal = !self.detail_modal;
             if self.detail_modal {
                 self.detail_modal_scroll = 0;
@@ -1064,7 +1111,7 @@ impl App {
             return;
         }
         let over_dock = self.show_detail
-            && self.view != View::Kanban
+            && !(self.context == Context::Board && self.display == DisplayMode::Kanban)
             && self
                 .hits
                 .detail_rect
@@ -1130,8 +1177,81 @@ mod tests {
     fn frontier_app() -> App {
         let mut app = App::base(Mode::Popup, Scope::Repo);
         app.beads = crate::bd::parse_list(FRONTIER_JSON).expect("frontier test fixture parses");
-        app.view = View::Frontier;
+        app.context = Context::Frontier;
         app
+    }
+
+    #[test]
+    fn each_context_remembers_its_own_selection_across_switches() {
+        let mut app = frontier_app();
+        // Board first: pick a bead.
+        app.set_context(Context::Board);
+        app.select("other-1".into());
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+        // Over to Frontier: first visit auto-selects its first row.
+        app.set_context(Context::Frontier);
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("map-1"),
+            "first frontier visit starts on its first row"
+        );
+        app.select("other-1".into());
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+        // Back to Board: its earlier selection is restored.
+        app.set_context(Context::Board);
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+        // And Frontier still holds its own.
+        app.set_context(Context::Frontier);
+        assert_eq!(app.selected.as_deref(), Some("other-1"));
+    }
+
+    #[test]
+    fn stepping_the_side_stack_switches_contexts_without_losing_selection() {
+        let mut app = frontier_app();
+        assert_eq!(app.context, Context::Frontier);
+        // j (down the stack) wraps Frontier → Maps → Board → Frontier.
+        app.step_context(1);
+        assert_eq!(app.context, Context::Maps);
+        app.step_context(1);
+        assert_eq!(app.context, Context::Board);
+        app.step_context(1);
+        assert_eq!(app.context, Context::Frontier);
+        // k (up the stack) goes back up.
+        app.step_context(-1);
+        assert_eq!(app.context, Context::Board);
+        app.step_context(-1);
+        assert_eq!(app.context, Context::Maps);
+    }
+
+    #[test]
+    fn nav_vert_moves_the_context_while_the_side_stack_is_focused() {
+        let mut app = frontier_app();
+        app.set_focus(Focus::Side);
+        app.nav_vert(1);
+        assert_eq!(app.context, Context::Maps);
+        // The main selection only auto-selects (and never moves) while the
+        // side stack owns the keys: on first entry it is the new context's
+        // first row, not whatever Board had selected.
+        assert_eq!(app.selected.as_deref(), Some("map-1"));
+    }
+
+    #[test]
+    fn nav_horiz_is_a_noop_while_the_side_stack_is_focused() {
+        // In the Frontier context h folds a map's children — but only while
+        // the main view owns the keys. With the side stack focused, h must
+        // not touch the main view.
+        let mut app = frontier_app();
+        app.set_focus(Focus::Side);
+        app.select("map-1".into());
+        app.nav_horiz(-1);
+        assert!(
+            app.frontier_collapsed.is_empty(),
+            "side-stack focus must not fold map children"
+        );
+        // Back in the main view it folds again.
+        app.set_focus(Focus::Main);
+        app.nav_horiz(-1);
+        assert!(app.frontier_collapsed.contains("map-1"));
     }
 
     #[test]
@@ -1203,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_renders_four_tabs_including_frontier() {
+    fn ui_renders_the_three_side_stack_contexts() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut app = frontier_app();
         let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
@@ -1215,8 +1335,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        for tab in ["List", "Table", "Kanban", "Frontier"] {
-            assert!(text.contains(tab), "activity bar missing {tab}");
+        for c in ["Board", "Frontier", "Maps"] {
+            assert!(text.contains(c), "side stack missing {c}");
         }
     }
 
@@ -1255,14 +1375,14 @@ mod tests {
         app.open_launch_picker();
         assert!(app.launch_picker.is_none(), "closed rows must not launch");
 
-        // Outside the Frontier view there is no launch key at all.
+        // Outside the Frontier context there is no launch key at all.
         let mut app = frontier_app();
-        app.view = View::List;
+        app.set_context(Context::Board);
         app.select("map-1".into());
         app.open_launch_picker();
         assert!(
             app.launch_picker.is_none(),
-            "Space on other views must no-op"
+            "Space outside the Frontier context must no-op"
         );
     }
 
@@ -1480,10 +1600,11 @@ mod tests {
         app.beads = vec![a, b];
         app.selected = Some("a".into());
         app.open_detail();
-        let before_view = app.view;
+        let before_context = app.context;
+        let before_display = app.display;
+        let before_focus = app.focus;
         let before_selected = app.selected.clone();
         let before_filter = app.filter.clone();
-        let before_sort = app.sort;
         let before_collapsed = app.collapsed.clone();
 
         // The board-scoped keys that stay inert while the modal owns the screen.
@@ -1498,10 +1619,10 @@ mod tests {
 
         assert!(app.detail_modal, "modal stays open under board keys");
         assert_eq!(app.selected, before_selected, "board selection untouched");
-        assert_eq!(app.view, before_view);
+        assert_eq!(app.context, before_context);
+        assert_eq!(app.display, before_display);
+        assert_eq!(app.focus, before_focus);
         assert_eq!(app.filter, before_filter, "board filter untouched");
-        assert!(!app.move_mode);
-        assert_eq!(app.sort, before_sort);
         assert_eq!(app.collapsed, before_collapsed);
         assert!(app.create_form.is_none(), "a must not open a form");
         assert!(!app.status_pick, "no inert key arms the status picker");
@@ -1593,7 +1714,7 @@ mod tests {
         let mut long = bead("long", "open");
         long.description = "word ".repeat(300);
         app.beads = vec![long, bead("other", "open")];
-        app.view = View::List; // the wide split (board + dock) only for non-Kanban
+        app.display = DisplayMode::List; // the wide split (board + dock) only for the List display
         app.selected = Some("long".into());
         // Render once so the dock rect is known to hit-testing.
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
@@ -1701,7 +1822,7 @@ mod tests {
         let mut long = bead("long", "open");
         long.description = "word ".repeat(300);
         app.beads = vec![long, bead("other", "open")];
-        app.view = View::List;
+        app.display = DisplayMode::List;
         app.selected = Some("long".into());
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
