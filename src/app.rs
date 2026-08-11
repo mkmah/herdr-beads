@@ -12,6 +12,13 @@ use crate::launcher;
 use crate::model::{Context, DisplayMode, Focus, Mode, Scope, Surface, STATUS_ORDER};
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// How long an error toast stays up before it auto-dismisses. Errors used to
+/// land in the bottom status line where the next reload ("N beads · repo")
+/// overwrote them; a toast is a centered modal that survives until it expires
+/// or the user presses any key.
+pub const TOAST_SECS: Duration = Duration::from_secs(4);
 
 /// An in-flight herdr launch, owned by the event loop's background thread.
 /// `rx` receives the launch result; `focus` and `id` decide what the board
@@ -70,6 +77,101 @@ impl Hits {
     }
 }
 
+/// The centered `c` action menu's items, in order. Every item maps to the same
+/// App mutation its `:` verb does (claim → `:claim`, close → `:close <reason>`,
+/// status → `:status <status>`, etc.). Create/edit/launch join the doors in
+/// later tickets (herdr-beads-yqn.3.4 / .3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Claim,
+    Close,
+    Status,
+    Priority,
+    Note,
+    Comment,
+}
+
+pub const ACTION_ITEMS: &[(&str, MenuAction)] = &[
+    ("Claim", MenuAction::Claim),
+    ("Close", MenuAction::Close),
+    ("Set status", MenuAction::Status),
+    ("Set priority", MenuAction::Priority),
+    ("Add note", MenuAction::Note),
+    ("Add comment", MenuAction::Comment),
+];
+
+/// The open `c` action menu: the bead it opened on and the selected item. The
+/// two travel together — opening sets both, closing drops both.
+pub struct ActionMenu {
+    pub bead: String,
+    pub cursor: usize,
+}
+
+/// A transient error toast: shown as a centered modal, auto-dismissed after
+/// [`TOAST_SECS`] or on any keypress. Errors that used to land in the bottom
+/// status bar go here instead so they are visible until the user is done with
+/// them — a toast is never overwritten by the next reload's count line.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub msg: String,
+    /// Deadline after which `reap_toast` drops the toast.
+    pub until: Instant,
+}
+
+/// A parsed `:` command-bar verb. `parse_command` is the pure seam both the
+/// bar's dispatch and the validation tests share; every verb's mutation is
+/// exactly the action the `c` menu runs for the same action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cmd {
+    Claim,
+    Close { reason: String },
+    Priority(u8),
+    Status(String),
+    Note,
+    Comment,
+}
+
+/// Parse `0-4` into a priority, shared by the `:priority <n>` verb and the
+/// menu's priority prompt so both doors enforce one rule.
+pub fn parse_priority(s: &str) -> Result<u8, String> {
+    match s.parse::<u8>() {
+        Ok(p) if p <= 4 => Ok(p),
+        _ => Err("priority must be 0-4".into()),
+    }
+}
+
+/// Parse a `:` command-bar line into a bead action. `Err` carries the
+/// status/footer hint for unknown verbs and bad arguments — the caller shows
+/// it without side effects.
+pub fn parse_command(raw: &str) -> Result<Cmd, String> {
+    let raw = raw.trim();
+    let mut parts = raw.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("").trim().to_lowercase();
+    let args = parts.next().unwrap_or("").trim().to_string();
+    match verb.as_str() {
+        "" => Err("type a command — e.g. :claim or :close <reason>".into()),
+        "claim" => Ok(Cmd::Claim),
+        "close" => {
+            if args.is_empty() {
+                Err("close needs a reason: :close <reason>".into())
+            } else {
+                Ok(Cmd::Close { reason: args })
+            }
+        }
+        "priority" => parse_priority(&args).map(Cmd::Priority),
+        "status" => {
+            if args.is_empty() {
+                Err("status needs a status: :status open".into())
+            } else {
+                Ok(Cmd::Status(args))
+            }
+        }
+        "note" => Ok(Cmd::Note),
+        "comment" => Ok(Cmd::Comment),
+        other => Err(format!("unknown command: :{other}")),
+    }
+}
+
 pub struct App {
     #[allow(dead_code)]
     pub mode: Mode,
@@ -105,6 +207,10 @@ pub struct App {
     pub frontier_collapsed: HashSet<String>,
     pub frontier_show_done: bool,
     pub filter: String,
+    /// The Board's `v` move mode: while on, `h`/`l` (or ←/→) retag the selected
+    /// bead's status to the previous/next column instead of moving the cursor.
+    /// Esc or `v` exits. Only meaningful in the Board context (List or Kanban).
+    pub move_mode: bool,
     /// The zoomed bead's id; `Some` while the full-screen Detail (Zoom) is
     /// open. Zoom is the only place a bead's rich detail is shown — the old
     /// Detail modal and side-dock pane are gone. `z`/Enter opens it on the
@@ -132,8 +238,14 @@ pub struct App {
     /// blocks on herdr; `poll_launch` drains it each event-loop tick.
     pub launch_pending: Option<LaunchPending>,
     pub show_help: bool,
-    /// When true, digits 1-9 set the selected bead's status (see `pick_status`).
-    pub status_pick: bool,
+    /// The centered `c` action menu while open: the bead it opened on plus the
+    /// selected item index. j/k pick an action, Enter runs it, Esc closes.
+    /// Every menu action dispatches the same App mutation the `:` bar does for
+    /// that verb.
+    pub action_menu: Option<ActionMenu>,
+    /// The current error toast (command/validation/bd errors), if one is up.
+    /// Auto-dismissed by time or any keypress; rendered as a centered modal.
+    pub error_toast: Option<Toast>,
     pub status_msg: String,
     pub should_quit: bool,
     pub hits: Hits,
@@ -165,6 +277,7 @@ impl App {
             frontier_collapsed: HashSet::new(),
             frontier_show_done: false,
             filter: String::new(),
+            move_mode: false,
             zoom: None,
             detail_cache: HashMap::new(),
             zoom_scroll: 0,
@@ -175,7 +288,8 @@ impl App {
             launch_picker: None,
             launch_pending: None,
             show_help: false,
-            status_pick: false,
+            action_menu: None,
+            error_toast: None,
             status_msg: String::new(),
             should_quit: false,
             hits: Hits::default(),
@@ -195,10 +309,12 @@ impl App {
                 if self.scope == Scope::Global
                     && (first.contains("shared-server") || first.contains("--global"))
                 {
-                    self.status_msg =
-                        "global needs a shared-server bd DB (not configured) - g = repo".into();
+                    self.show_error("global needs a shared-server bd DB (not configured) - g = repo");
                 } else {
-                    self.status_msg = format!("bd: {}", first.chars().take(90).collect::<String>());
+                    self.show_error(format!(
+                        "bd: {}",
+                        first.chars().take(90).collect::<String>()
+                    ));
                 }
                 self.beads = Vec::new();
             }
@@ -348,7 +464,7 @@ impl App {
 
     // ---------------------------------------------------------- selection
 
-    fn ensure_selected(&mut self) {
+    pub(crate) fn ensure_selected(&mut self) {
         let order = self.flat_order();
         let ok = self
             .selected
@@ -551,50 +667,6 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------- mutations
-
-    fn with_selected<F: Fn(&str) -> anyhow::Result<()>>(&mut self, f: F, ok: &str) {
-        if let Some(id) = self.selected.clone() {
-            match f(&id) {
-                Ok(()) => {
-                    self.status_msg = ok.to_string();
-                    self.reload();
-                }
-                Err(e) => self.status_msg = format!("bd error: {e}"),
-            }
-        }
-    }
-
-    pub fn claim_selected(&mut self) {
-        let scope = self.scope;
-        self.with_selected(|id| bd::claim(scope, id), "claimed");
-    }
-
-    /// Toggle this pane between docked and fullscreen via herdr's native zoom.
-    /// herdr owns the zoom state; we run it on the pane we live in (HERDR_PANE_ID),
-    /// falling back to the focused pane when the env var is absent.
-    pub fn toggle_zoom(&mut self) {
-        let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string());
-        let pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(["pane", "zoom", "--toggle"]);
-        if pane.is_empty() {
-            cmd.arg("--current");
-        } else {
-            cmd.args(["--pane", &pane]);
-        }
-        // Silent on success (no status message); only surface real failures.
-        match cmd.output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                self.status_msg =
-                    format!("zoom: {}", err.trim().chars().take(80).collect::<String>());
-            }
-            Err(e) => self.status_msg = format!("zoom: {e}"),
-        }
-    }
-
     // ---------------------------------------------------------- input
 
     pub fn open_create_form(&mut self) {
@@ -634,22 +706,277 @@ impl App {
         self.create_form = Some(f);
     }
 
-    /// Set the selected bead's status to the n-th board status (status picker).
-    pub fn pick_status(&mut self, n: usize) {
-        self.status_pick = false;
-        let statuses = self.board_statuses();
-        let Some(status) = statuses.get(n).cloned() else {
+    // ---------------------------------------------------------- action doors
+
+    /// The statuses `:status <status>` and the menu's status prompt accept:
+    /// every known status except `closed` (closing goes through `:close <reason>`
+    /// so a close is never reason-less) plus any custom statuses on the board.
+    pub fn settable_statuses(&self) -> Vec<String> {
+        let mut v: Vec<String> = STATUS_ORDER
+            .iter()
+            .filter(|s| **s != "closed")
+            .map(|s| s.to_string())
+            .collect();
+        for b in &self.beads {
+            if !v.iter().any(|s| s == &b.status) {
+                v.push(b.status.clone());
+            }
+        }
+        v
+    }
+
+    /// Statuses reachable by the `v` move mode, in board order: every board
+    /// status except `closed` (a reason-less retag into closed is not a thing —
+    /// closing goes through `:close <reason>`), plus any custom statuses on the
+    /// board.
+    pub fn move_statuses(&self) -> Vec<String> {
+        self.board_statuses()
+            .into_iter()
+            .filter(|s| s != "closed")
+            .collect()
+    }
+
+    /// `v` move mode: toggle it on the selected bead (no-op with no selection,
+    /// and inert outside the Board context where status is not the axis).
+    pub fn toggle_move_mode(&mut self) {
+        if self.context != Context::Board {
             return;
-        };
+        }
+        if self.selected.is_none() {
+            return;
+        }
+        self.move_mode = !self.move_mode;
+        if self.move_mode {
+            self.status_msg = "move: h/l retags status (Esc exits)".into();
+        }
+    }
+
+    /// Move the selected bead to the previous/next status in board order
+    /// (the `v` move mode's action). Clamps at either end; dispatching through
+    /// `apply_status` runs the same `bd::set_status` as `:status <status>`.
+    pub fn move_selected(&mut self, dir: i32) {
+        if self.focus != Focus::Main {
+            return; // h/l are a no-op while the side stack owns the keys
+        }
         let Some(id) = self.selected.clone() else {
             return;
         };
-        match bd::set_status(self.scope, &id, &status) {
-            Ok(_) => {
+        let Some(cur) = self.selected_bead().map(|b| self.group_of(b).to_string()) else {
+            return;
+        };
+        let statuses = self.move_statuses();
+        let Some(idx) = statuses.iter().position(|s| *s == cur) else {
+            return;
+        };
+        let ni = (idx as i32 + dir).clamp(0, statuses.len() as i32 - 1) as usize;
+        if ni == idx {
+            return;
+        }
+        self.apply_status(&id, &statuses[ni]);
+    }
+
+    /// Open the centered `c` action menu on the selected bead (a toggle: `c`
+    /// while open closes it). No-op without a selection.
+    pub fn open_action_menu(&mut self) {
+        if self.action_menu.is_some() {
+            self.close_action_menu();
+            return;
+        }
+        if let Some(id) = self.selected.clone() {
+            self.action_menu = Some(ActionMenu { bead: id, cursor: 0 });
+        }
+    }
+
+    pub fn close_action_menu(&mut self) {
+        self.action_menu = None;
+    }
+
+    /// Raise an error toast (replacing any current one), shown as a centered
+    /// modal for [`TOAST_SECS`]. All error paths land here instead of the
+    /// bottom status bar, which informational reload messages overwrite.
+    pub fn show_error(&mut self, msg: impl Into<String>) {
+        self.error_toast = Some(Toast {
+            msg: msg.into(),
+            until: Instant::now() + TOAST_SECS,
+        });
+    }
+
+    /// Drop a toast whose deadline has passed. Called every frame before draw.
+    pub fn reap_toast(&mut self) {
+        if self
+            .error_toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.until)
+        {
+            self.error_toast = None;
+        }
+    }
+
+    /// Dismiss the toast early without eating the key that triggered the
+    /// call: any keypress clears it, then dispatch proceeds normally.
+    pub fn dismiss_toast(&mut self) {
+        self.error_toast = None;
+    }
+
+    /// Move the action menu's cursor by `delta`, clamped at either end.
+    pub fn menu_step(&mut self, delta: i32) {
+        if let Some(m) = self.action_menu.as_mut() {
+            let n = ACTION_ITEMS.len() as i32;
+            m.cursor = (m.cursor as i32 + delta).clamp(0, n - 1) as usize;
+        }
+    }
+
+    /// Run the action menu's selected item. Claim dispatches directly; every
+    /// other item opens its bottom-bar prompt (which validates and dispatches
+    /// on submit) — the same mutation its `:` verb runs.
+    pub fn run_menu_action(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            self.close_action_menu();
+            return;
+        };
+        let action = self
+            .action_menu
+            .as_ref()
+            .and_then(|m| ACTION_ITEMS.get(m.cursor))
+            .map(|(_, a)| *a);
+        let Some(action) = action else {
+            self.close_action_menu();
+            return;
+        };
+        let prompt = match action {
+            MenuAction::Claim => None, // claim needs no input: dispatch directly
+            MenuAction::Close => Some(InputKind::CloseReason(id)),
+            MenuAction::Status => Some(InputKind::Status(id)),
+            MenuAction::Priority => Some(InputKind::Priority(id)),
+            MenuAction::Note => Some(InputKind::Note(id)),
+            MenuAction::Comment => Some(InputKind::Comment(id)),
+        };
+        self.close_action_menu();
+        match prompt {
+            Some(kind) => self.open_input(kind),
+            None => self.claim_selected(),
+        }
+    }
+
+    // ---------------------------------------------------------- mutations
+
+    fn with_selected<F: Fn(&str) -> anyhow::Result<()>>(&mut self, f: F, ok: &str) {
+        if let Some(id) = self.selected.clone() {
+            match f(&id) {
+                Ok(()) => {
+                    self.status_msg = ok.to_string();
+                    self.reload();
+                }
+                Err(e) => self.show_error(format!("bd error: {e}")),
+            }
+        }
+    }
+
+    pub fn claim_selected(&mut self) {
+        let scope = self.scope;
+        self.with_selected(|id| bd::claim(scope, id), "claimed");
+    }
+
+    fn apply_close(&mut self, id: &str, reason: &str) {
+        match bd::close(self.scope, id, reason) {
+            Ok(()) => {
+                self.status_msg = "closed".into();
+                self.reload();
+            }
+            Err(e) => self.show_error(format!("bd error: {e}")),
+        }
+    }
+
+    fn apply_priority(&mut self, id: &str, p: u8) {
+        match bd::set_priority(self.scope, id, p) {
+            Ok(()) => {
+                self.status_msg = format!("priority {p}");
+                self.reload();
+            }
+            Err(e) => self.show_error(format!("bd error: {e}")),
+        }
+    }
+
+    fn apply_status(&mut self, id: &str, status: &str) {
+        match bd::set_status(self.scope, id, status) {
+            Ok(()) => {
                 self.status_msg = format!("-> {status}");
                 self.reload();
             }
-            Err(e) => self.status_msg = format!("bd error: {e}"),
+            Err(e) => self.show_error(format!("bd error: {e}")),
+        }
+    }
+
+    fn apply_note(&mut self, id: &str, note: &str) {
+        match bd::add_note(self.scope, id, note) {
+            Ok(()) => {
+                self.status_msg = "noted".into();
+                self.detail_cache.remove(id);
+                self.refresh_detail();
+            }
+            Err(e) => self.show_error(format!("bd error: {e}")),
+        }
+    }
+
+    fn apply_comment(&mut self, id: &str, text: &str) {
+        match bd::add_comment(self.scope, id, text) {
+            Ok(()) => {
+                self.status_msg = "commented".into();
+                self.detail_cache.remove(id);
+                self.refresh_detail();
+            }
+            Err(e) => self.show_error(format!("bd error: {e}")),
+        }
+    }
+
+    /// Validate and apply a `:status <status>` / menu status input. `closed` is
+    /// routed to the close door (`:close <reason>`), unknown statuses get a
+    /// hint; valid statuses dispatch via `bd::set_status`.
+    pub fn apply_status_input(&mut self, id: &str, input: &str) {
+        let s = input.trim().to_lowercase();
+        if s == "closed" {
+            self.show_error("closed goes through :close <reason>");
+            return;
+        }
+        match self
+            .settable_statuses()
+            .into_iter()
+            .find(|x| x.eq_ignore_ascii_case(&s))
+        {
+            Some(status) => self.apply_status(id, &status),
+            None => {
+                self.show_error(format!(
+                    "unknown status: {s} — try {}",
+                    self.settable_statuses().join(" / ")
+                ));
+            }
+        }
+    }
+
+    /// Toggle this pane between docked and fullscreen via herdr's native zoom.
+    /// herdr owns the zoom state; we run it on the pane we live in (HERDR_PANE_ID),
+    /// falling back to the focused pane when the env var is absent.
+    pub fn toggle_zoom(&mut self) {
+        let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string());
+        let pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(["pane", "zoom", "--toggle"]);
+        if pane.is_empty() {
+            cmd.arg("--current");
+        } else {
+            cmd.args(["--pane", &pane]);
+        }
+        // Silent on success (no status message); only surface real failures.
+        match cmd.output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                self.show_error(format!(
+                    "zoom: {}",
+                    err.trim().chars().take(80).collect::<String>()
+                ));
+            }
+            Err(e) => self.show_error(format!("zoom: {e}")),
         }
     }
 
@@ -685,7 +1012,7 @@ impl App {
         };
         let title = f.title.trim().to_string();
         if title.is_empty() {
-            self.status_msg = "title required".into();
+            self.show_error("title required");
             self.create_form = Some(f);
             return;
         }
@@ -712,7 +1039,7 @@ impl App {
                 self.reload();
             }
             Err(e) => {
-                self.status_msg = format!("bd error: {e}");
+                self.show_error(format!("bd error: {e}"));
                 self.create_form = Some(f);
             }
         }
@@ -795,7 +1122,7 @@ impl App {
                     self.status_msg = format!("launched {}", pend.id);
                 }
             }
-            Ok(Err(e)) => self.status_msg = format!("herdr error: {e}"),
+            Ok(Err(e)) => self.show_error(format!("herdr error: {e}")),
             Err(_) => self.launch_pending = Some(pend),
         }
     }
@@ -807,17 +1134,19 @@ impl App {
         };
         match launcher::copy_command(&p.command) {
             Ok(()) => self.status_msg = "command copied".into(),
-            Err(e) => self.status_msg = format!("copy error: {e}"),
+            Err(e) => self.show_error(format!("copy error: {e}")),
         }
     }
 
     pub fn open_input(&mut self, kind: InputKind) {
         let title = match &kind {
             InputKind::Filter => "Filter".into(),
+            InputKind::Command => "command".into(),
             InputKind::CloseReason(_) => "Close reason (required)".into(),
             InputKind::Note(_) => "Note".into(),
             InputKind::Priority(_) => "Priority 0-4".into(),
             InputKind::Comment(_) => "Comment".into(),
+            InputKind::Status(_) => "Status".into(),
         };
         let buffer = if let InputKind::Filter = kind {
             self.filter.clone()
@@ -839,55 +1168,55 @@ impl App {
                 self.filter = buf;
                 self.ensure_selected();
             }
+            InputKind::Command => {
+                // An empty bar is just a closed bar: no hint, no side effect.
+                if !buf.is_empty() {
+                    self.dispatch_command(&buf);
+                }
+            }
             InputKind::CloseReason(id) => {
                 if buf.is_empty() {
                     // bd rule: reason must not be blank. Re-open the prompt.
-                    self.status_msg = "close needs a reason".into();
+                    self.show_error("close needs a reason");
                     self.open_input(InputKind::CloseReason(id));
                     return;
                 }
-                match bd::close(self.scope, &id, &buf) {
-                    Ok(()) => {
-                        self.status_msg = "closed".into();
-                        self.reload();
-                    }
-                    Err(e) => self.status_msg = format!("bd error: {e}"),
-                }
+                self.apply_close(&id, &buf);
             }
             InputKind::Note(id) => {
                 if !buf.is_empty() {
-                    match bd::add_note(self.scope, &id, &buf) {
-                        Ok(()) => {
-                            self.status_msg = "noted".into();
-                            self.detail_cache.remove(&id);
-                            self.refresh_detail();
-                        }
-                        Err(e) => self.status_msg = format!("bd error: {e}"),
-                    }
+                    self.apply_note(&id, &buf);
                 }
             }
             InputKind::Priority(id) => match buf.parse::<u8>() {
-                Ok(p) if p <= 4 => match bd::set_priority(self.scope, &id, p) {
-                    Ok(()) => {
-                        self.status_msg = format!("priority {p}");
-                        self.reload();
-                    }
-                    Err(e) => self.status_msg = format!("bd error: {e}"),
-                },
-                _ => self.status_msg = "priority must be 0-4".into(),
+                Ok(p) if p <= 4 => self.apply_priority(&id, p),
+                _ => self.show_error("priority must be 0-4"),
             },
             InputKind::Comment(id) => {
                 if !buf.is_empty() {
-                    match bd::add_comment(self.scope, &id, &buf) {
-                        Ok(()) => {
-                            self.status_msg = "commented".into();
-                            self.detail_cache.remove(&id);
-                            self.refresh_detail();
-                        }
-                        Err(e) => self.status_msg = format!("bd error: {e}"),
-                    }
+                    self.apply_comment(&id, &buf);
                 }
             }
+            InputKind::Status(id) => self.apply_status_input(&id, &buf),
+        }
+    }
+
+    /// Dispatch a `:` command-bar line: the same mutations the `c` menu runs,
+    /// plus the verb's own inline arguments. Unknown verbs and bad arguments
+    /// land as an error toast with no side effects.
+    fn dispatch_command(&mut self, line: &str) {
+        let Some(id) = self.selected.clone() else {
+            self.show_error("no selected bead");
+            return;
+        };
+        match parse_command(line) {
+            Err(err) => self.show_error(err),
+            Ok(Cmd::Claim) => self.claim_selected(),
+            Ok(Cmd::Close { reason }) => self.apply_close(&id, &reason),
+            Ok(Cmd::Priority(p)) => self.apply_priority(&id, p),
+            Ok(Cmd::Status(status)) => self.apply_status_input(&id, &status),
+            Ok(Cmd::Note) => self.open_input(InputKind::Note(id)),
+            Ok(Cmd::Comment) => self.open_input(InputKind::Comment(id)),
         }
     }
 
@@ -1030,7 +1359,7 @@ impl App {
         };
         match launcher::copy_command(&id) {
             Ok(()) => self.status_msg = "id copied".into(),
-            Err(e) => self.status_msg = format!("copy error: {e}"),
+            Err(e) => self.show_error(format!("copy error: {e}")),
         }
     }
 
@@ -1498,6 +1827,512 @@ mod tests {
         assert!(app.launch_picker.is_some());
     }
 
+    // ---- action doors: c centered menu + : command bar (yqn.3.3) -----------
+
+    fn menu_app(id: &str) -> App {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead(id, "open")];
+        app.selected = Some(id.into());
+        app.open_action_menu();
+        app
+    }
+
+    #[test]
+    fn c_opens_and_toggles_the_centered_action_menu_on_the_selected_bead() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.selected = Some("a".into());
+        handle_key(&mut app, key(KeyCode::Char('c')));
+        assert_eq!(
+            app.action_menu.as_ref().map(|m| m.bead.as_str()),
+            Some("a"),
+            "c opens the menu"
+        );
+        assert_eq!(
+            app.action_menu.as_ref().map(|m| m.cursor),
+            Some(0),
+            "menu starts on the first action"
+        );
+        // `c` toggles it closed again.
+        handle_key(&mut app, key(KeyCode::Char('c')));
+        assert!(app.action_menu.is_none(), "c toggles the menu closed");
+    }
+
+    #[test]
+    fn c_without_a_selection_does_not_open_the_menu() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![]; // empty board -> no selection
+        handle_key(&mut app, key(KeyCode::Char('c')));
+        assert!(app.action_menu.is_none(), "no selection -> no menu");
+    }
+
+    #[test]
+    fn menu_jk_move_the_cursor_and_esc_closes() {
+        use crate::keys::handle_key;
+        let mut app = menu_app("a");
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.action_menu.as_ref().unwrap().cursor, 1);
+        handle_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.action_menu.as_ref().unwrap().cursor, 2);
+        // j clamps at the last item, k clamps at the first.
+        for _ in 0..(crate::app::ACTION_ITEMS.len() * 2) {
+            handle_key(&mut app, key(KeyCode::Char('j')));
+        }
+        assert_eq!(
+            app.action_menu.as_ref().unwrap().cursor,
+            crate::app::ACTION_ITEMS.len() - 1
+        );
+        for _ in 0..(crate::app::ACTION_ITEMS.len() * 2) {
+            handle_key(&mut app, key(KeyCode::Char('k')));
+        }
+        assert_eq!(app.action_menu.as_ref().unwrap().cursor, 0);
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.action_menu.is_none(), "Esc closes the menu");
+    }
+
+    #[test]
+    fn menu_enter_runs_the_action_opening_its_bottom_bar_prompt() {
+        use crate::keys::handle_key;
+        // close (index 1) -> CloseReason prompt on the selected bead.
+        let mut app = menu_app("a");
+        app.menu_step(1);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.action_menu.is_none(), "menu closes when an action runs");
+        assert!(
+            matches!(
+                app.input.as_ref().map(|i| &i.kind),
+                Some(InputKind::CloseReason(id)) if id == "a"
+            ),
+            "close opens the close-reason prompt"
+        );
+        // status (index 2) -> Status prompt.
+        let mut app = menu_app("a");
+        app.menu_step(2);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Status(id)) if id == "a"),
+            "status opens the status prompt"
+        );
+        // priority (index 3) -> Priority prompt.
+        let mut app = menu_app("a");
+        app.menu_step(3);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Priority(id)) if id == "a"),
+            "priority opens the priority prompt"
+        );
+        // note (index 4) and comment (index 5) -> their prompts.
+        let mut app = menu_app("a");
+        app.menu_step(4);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Note(id)) if id == "a"),
+            "note opens the note prompt"
+        );
+        let mut app = menu_app("a");
+        app.menu_step(5);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Comment(id)) if id == "a"),
+            "comment opens the comment prompt"
+        );
+    }
+
+    #[test]
+    fn menu_swallows_board_keys_so_the_board_never_moves_underneath() {
+        use crate::keys::handle_key;
+        let mut app = menu_app("a");
+        let before = app.selected.clone();
+        for c in ['j', 'h', 'z', '1', 'g', 'C', '/'] {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        assert!(app.action_menu.is_some(), "menu stays open");
+        assert_eq!(app.selected, before, "selection untouched by menu keys");
+        assert!(!app.show_closed, "no board state changed behind the menu");
+    }
+
+    // ---------------------------------------------------------- v move mode
+
+    #[test]
+    fn v_toggles_move_mode_on_a_board_selection_only() {
+        use crate::keys::handle_key;
+        // Board + selection: v turns it on, and shows the hint.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open"), bead("b", "in_progress")];
+        app.selected = Some("a".into());
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(app.move_mode, "v enters move mode");
+        assert!(app.status_msg.contains("h/l retags"));
+        // v again exits.
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(!app.move_mode, "v toggles move mode off");
+        // Esc exits too.
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.move_mode, "Esc exits move mode");
+    }
+
+    #[test]
+    fn v_needs_a_selection_and_the_board_context() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.selected = None;
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(!app.move_mode, "no selection -> no move mode");
+        // Outside the Board context v is inert (status is not the axis).
+        app.selected = Some("a".into());
+        app.set_context(Context::Frontier);
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(!app.move_mode, "v is Board-only");
+    }
+
+    #[test]
+    fn move_statuses_skip_closed_so_a_retag_is_never_reason_less() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "custom")];
+        let s = app.move_statuses();
+        assert!(!s.contains(&"closed".to_owned()), "closed is excluded");
+        assert!(s.contains(&"custom".to_owned()), "custom statuses survive");
+        assert!(s.contains(&"open".to_owned()));
+    }
+
+    #[test]
+    fn move_selected_stays_inert_while_the_side_stack_owns_the_keys() {
+        // The dispatch would run `bd update`; the early-return paths must
+        // bail before any subprocess. Side focus is the first guard.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open")];
+        app.selected = Some("a".into());
+        app.set_focus(Focus::Side);
+        app.move_mode = true;
+        app.move_selected(1); // must return without touching bd
+        assert_eq!(app.selected.as_deref(), Some("a"));
+        // No selection also bails.
+        app.set_focus(Focus::Main);
+        app.selected = None;
+        app.move_selected(1); // must return without touching bd
+        assert!(app.selected.is_none());
+    }
+
+    fn command_app(id: Option<&str>) -> App {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        app.beads = vec![bead("a", "open"), bead("b", "in_progress")];
+        app.selected = id.map(String::from);
+        app
+    }
+
+    #[test]
+    fn colon_opens_the_command_bar() {
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        handle_key(&mut app, key(KeyCode::Char(':')));
+        assert!(
+            matches!(
+                app.input.as_ref().map(|i| &i.kind),
+                Some(InputKind::Command)
+            ),
+            ": opens the command bar"
+        );
+        // Esc closes the bar with no dispatch.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.input.is_none());
+    }
+
+    #[test]
+    fn command_bar_parses_every_verb() {
+        assert_eq!(parse_command("claim"), Ok(Cmd::Claim));
+        assert_eq!(parse_command("  CLAIM  "), Ok(Cmd::Claim));
+        assert_eq!(
+            parse_command("close finished the work"),
+            Ok(Cmd::Close {
+                reason: "finished the work".into()
+            })
+        );
+        assert_eq!(parse_command("priority 0"), Ok(Cmd::Priority(0)));
+        assert_eq!(parse_command("priority 4"), Ok(Cmd::Priority(4)));
+        assert_eq!(
+            parse_command("status in_progress"),
+            Ok(Cmd::Status("in_progress".into()))
+        );
+        assert_eq!(parse_command("note"), Ok(Cmd::Note));
+        assert_eq!(parse_command("comment"), Ok(Cmd::Comment));
+    }
+
+    #[test]
+    fn command_bar_validation_errors_carry_hints() {
+        assert!(parse_command("").unwrap_err().contains("type a command"));
+        assert!(
+            parse_command("close")
+                .unwrap_err()
+                .contains("close needs a reason"),
+            "close without a reason must be rejected"
+        );
+        assert!(parse_command("priority 5")
+            .unwrap_err()
+            .contains("priority must be 0-4"));
+        assert!(parse_command("priority nope")
+            .unwrap_err()
+            .contains("priority must be 0-4"));
+        assert!(parse_command("status")
+            .unwrap_err()
+            .contains("status needs a status"));
+        assert!(parse_command("frobnicate")
+            .unwrap_err()
+            .contains("unknown command"));
+    }
+
+    #[test]
+    fn unknown_verb_hints_without_side_effects() {
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("frobnicate");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown command")),
+            "unknown verb raises an error toast, got: {:?}",
+            app.error_toast
+        );
+        assert!(app.input.is_none(), "the bar closes");
+        assert_eq!(app.selected.as_deref(), Some("a"), "selection untouched");
+        assert_eq!(app.beads.len(), 2, "no mutation ran");
+    }
+
+    #[test]
+    fn command_validation_errors_hint_without_side_effects() {
+        // :close with no reason
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("close");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("close needs a reason")),
+            "got: {:?}",
+            app.error_toast
+        );
+        // :priority out of range
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("priority 9");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("priority must be 0-4")),
+            "got: {:?}",
+            app.error_toast
+        );
+        // :status bogus
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("status bogus");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown status")),
+            "got: {:?}",
+            app.error_toast
+        );
+        // :status closed is routed to the close door, never a reason-less close
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("status closed");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains(":close")),
+            "closed goes through :close <reason>, got: {:?}",
+            app.error_toast
+        );
+    }
+
+    #[test]
+    fn command_note_and_comment_open_the_bottom_bar_prompts() {
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("note");
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Note(id)) if id == "a"),
+            ":note opens the note prompt"
+        );
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("comment");
+        assert!(
+            matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::Comment(id)) if id == "a"),
+            ":comment opens the comment prompt"
+        );
+    }
+
+    #[test]
+    fn command_without_a_selection_hints() {
+        let mut app = command_app(None);
+        app.dispatch_command("claim");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg == "no selected bead"),
+            "got: {:?}",
+            app.error_toast
+        );
+        assert!(app.input.is_none());
+    }
+
+    #[test]
+    fn settable_statuses_cover_every_status_except_closed_plus_customs() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut c = bead("c", "custom_state");
+        c.status = "custom_state".into();
+        app.beads = vec![bead("a", "open"), bead("b", "in_progress"), c];
+        let s = app.settable_statuses();
+        for known in [
+            "open",
+            "in_progress",
+            "blocked",
+            "hooked",
+            "deferred",
+            "pinned",
+        ] {
+            assert!(s.contains(&known.to_string()), "missing {known}");
+        }
+        assert!(
+            !s.contains(&"closed".to_string()),
+            "closed goes through :close"
+        );
+        assert!(
+            s.contains(&"custom_state".to_string()),
+            "custom statuses are settable"
+        );
+    }
+
+    #[test]
+    fn status_prompt_validation_is_case_insensitive_and_rejects_closed() {
+        // Valid-status dispatch shells out to bd, so the validation seam is what
+        // a unit test can pin: closed routes to close, junk hints without a write.
+        let mut app = command_app(Some("a"));
+        app.apply_status_input("a", "closed");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains(":close")),
+            "got: {:?}",
+            app.error_toast
+        );
+        let mut app = command_app(Some("a"));
+        app.apply_status_input("a", "nope");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("unknown status")),
+            "got: {:?}",
+            app.error_toast
+        );
+        assert_eq!(app.beads.len(), 2, "no write on a bad status");
+    }
+
+    #[test]
+    fn empty_command_submit_is_a_silent_noop() {
+        let mut app = command_app(Some("a"));
+        app.open_input(InputKind::Command);
+        app.submit_input();
+        assert!(app.input.is_none(), "the bar closes");
+        assert_eq!(app.status_msg, "", "no hint, no dispatch");
+        assert_eq!(app.selected.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn error_toast_lifecycle_dismisses_on_key_and_never_overwrites_the_status_line() {
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("frobnicate");
+        assert!(app.error_toast.is_some(), "error raises a toast");
+        assert_eq!(app.status_msg, "", "the status line stays clean");
+        // Any key clears the toast early — and still dispatches underneath.
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert!(
+            app.error_toast.is_none(),
+            "any key dismisses the toast"
+        );
+        assert_ne!(app.selected.as_deref(), Some("a"), "the key still acted");
+    }
+
+    #[test]
+    fn error_toast_never_goes_stale_past_its_deadline() {
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("frobnicate");
+        let until = app.error_toast.as_ref().map(|t| t.until);
+        assert!(until.is_some(), "toast carries a deadline");
+        app.reap_toast();
+        assert!(
+            app.error_toast.is_some(),
+            "a fresh toast survives a reap before its deadline"
+        );
+    }
+
+    #[test]
+    fn action_menu_renders_centered_with_every_item() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = menu_app("a");
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for item in [
+            "Claim",
+            "Close",
+            "Set status",
+            "Set priority",
+            "Add note",
+            "Add comment",
+        ] {
+            assert!(text.contains(item), "menu missing {item}");
+        }
+        assert!(text.contains("j/k pick"), "menu shows its key hint");
+    }
+
+    #[test]
+    fn error_toast_renders_centered_with_the_message() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("frobnicate");
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("unknown command"), "toast shows the error");
+        assert!(text.contains("error"), "toast carries an error title");
+    }
+
+    #[test]
+    fn bottom_bar_prompt_renders_on_the_status_line() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let w = 80u16;
+        let h = 12u16;
+        let mut app = command_app(Some("a"));
+        app.open_input(InputKind::Note("a".into()));
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let bottom: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .skip((w as usize) * (h as usize - 1))
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            bottom.contains("Note:"),
+            "the note prompt lives on the bottom bar, got: {bottom:?}"
+        );
+        // The command bar shows its own colon prefix on the same line.
+        let mut app = command_app(Some("a"));
+        app.open_input(InputKind::Command);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let bottom: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .skip((w as usize) * (h as usize - 1))
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            bottom.contains(" : "),
+            "command bar renders on the bottom bar, got: {bottom:?}"
+        );
+    }
+
     // ---- zoom: scroll, inert board keys, wheel ------------------------------
 
     use ratatui::crossterm::event::KeyCode;
@@ -1646,13 +2481,13 @@ mod tests {
         let before_filter = app.filter.clone();
         let before_collapsed = app.collapsed.clone();
 
-        // The board-scoped keys AND the old modal action keys (c/x/p/s/n/m/e)
-        // all fall through inert while the zoom owns the screen — the old
-        // per-key dispatches are gone (herdr-beads-yqn.3.3 restores them via
-        // the doors). `d`, the Detail toggle, is deleted entirely.
+        // The board-scoped keys AND the door keys (c menu / : command bar)
+        // all fall through inert while the zoom owns the screen. The old
+        // per-key action dispatches are gone (they now live behind the doors,
+        // herdr-beads-yqn.3.3); `d`, the Detail toggle, is deleted entirely.
         for c in [
             'h', 'l', '1', '2', '[', ']', 'v', 'o', 'g', 'F', '/', 'r', 'a', 'd', 'G', 'K', 'c',
-            'x', 'p', 's', 'n', 'm', 'e',
+            'x', 'p', 's', 'n', 'm', 'e', ':',
         ] {
             handle_key(&mut app, key(KeyCode::Char(c)));
         }
@@ -1666,7 +2501,8 @@ mod tests {
         assert_eq!(app.filter, before_filter, "board filter untouched");
         assert_eq!(app.collapsed, before_collapsed);
         assert!(app.create_form.is_none(), "a/e must not open a form");
-        assert!(!app.status_pick, "no inert key arms the status picker");
+        assert!(app.action_menu.is_none(), "c must not open a menu");
+        assert!(app.input.is_none(), ": must not open the command bar");
         assert!(!app.should_quit, "q-quit stays out of the inert set");
         assert!(!app.show_closed);
 

@@ -1,9 +1,13 @@
-//! A single-line text prompt overlay used for filter / close-reason / note /
-//! priority / create. The App owns dispatch on submit (see `submit_input`).
+//! A single-line text prompt shown on the bottom-bar line, used for the
+//! `/` filter, the `:` command bar, and the door-fed prompts (close-reason /
+//! priority / status / note / comment). The App owns dispatch on submit (see
+//! `submit_input`).
 
 #[derive(Debug, Clone)]
 pub enum InputKind {
     Filter,
+    /// The `:` command bar: a verb line parsed into a bead action.
+    Command,
     /// close the given bead id with the typed reason (required)
     CloseReason(String),
     /// append a note to the given bead id
@@ -12,6 +16,8 @@ pub enum InputKind {
     Priority(String),
     /// add a comment to the given bead id
     Comment(String),
+    /// set the status of the given bead id (validated against board statuses)
+    Status(String),
 }
 
 #[derive(Debug, Clone)]

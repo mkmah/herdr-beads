@@ -4,8 +4,9 @@
 use crate::app::{App, Hits};
 use crate::config::{Config, Surface as ConfigSurface};
 use crate::form::CreateForm;
+use crate::input::InputKind;
 use crate::keys::help_lines;
-use crate::model::{status_label, Context, Focus, Surface};
+use crate::model::{Context, Focus, Surface};
 use crate::ui::theme;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -150,30 +151,148 @@ pub fn centered_rect(px: u16, py: u16, area: Rect) -> Rect {
     .split(v[1])[1]
 }
 
+/// Bottom-bar text prompt, drawn over the status line: the `/` filter, the `:`
+/// command bar, and the door-fed prompts (close-reason / priority / status /
+/// note / comment) all share this one style. The buffer's tail stays visible
+/// so the cursor never walks off the terminal edge.
 pub fn render_input(f: &mut Frame, area: Rect, app: &App) {
     let Some(inp) = app.input.as_ref() else {
         return;
     };
-    let w = area.width.min(70);
+    let prefix = match inp.kind {
+        InputKind::Command => " : ".to_string(),
+        _ => format!(" {}: ", inp.title),
+    };
+    let full = format!("{prefix}{}█", inp.buffer);
+    let w = area.width as usize;
+    let chars: Vec<char> = full.chars().collect();
+    let start = chars.len().saturating_sub(w);
+    let shown: String = chars[start..].iter().collect();
     let rect = Rect::new(
-        area.x + (area.width.saturating_sub(w)) / 2,
-        area.y + area.height / 2,
+        area.x,
+        area.y.saturating_add(area.height).saturating_sub(1),
+        area.width,
+        1,
+    );
+    // Clear the whole line first: the status bar's key hints are still in the
+    // buffer underneath, and the prompt must not sit on top of them.
+    f.render_widget(Clear, rect);
+    f.buffer_mut().set_stringn(
+        rect.x,
+        rect.y,
+        shown,
+        rect.width.into(),
+        Style::default()
+            .fg(theme::MAUVE)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
+/// The error toast modal: a small centered box carrying the last error, with a
+/// red rounded border. Informational only — it never swallows keys, auto-
+/// dismisses after [`crate::app::TOAST_SECS`], and any keypress clears it.
+pub fn render_error_toast(f: &mut Frame, area: Rect, toast: &crate::app::Toast) {
+    let text: String = toast.msg.chars().take(200).collect();
+    let w = 64u16.min(area.width.saturating_sub(4)).max(20);
+    let inner_w = w.saturating_sub(2) as usize;
+    // Estimate the wrapped row count so the box hugs the message: each line
+    // holds ~`inner_w` chars; add borders + a pad line.
+    let rows = text.chars().count().div_ceil(inner_w.max(1)).max(1) as u16;
+    let h = (rows + 3).min(area.height.saturating_sub(4)).max(3);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
         w,
-        3,
+        h,
     );
     f.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::MAUVE))
-        .title(format!(" {} ", inp.title))
+        .border_style(Style::default().fg(theme::RED))
+        .title(Span::styled(
+            " error ",
+            Style::default()
+                .fg(theme::RED)
+                .add_modifier(Modifier::BOLD),
+        ))
         .style(Style::default().bg(Color::Reset));
-    let text = Line::from(vec![
-        Span::styled("› ", Style::default().fg(theme::MAUVE)),
-        Span::styled(inp.buffer.clone(), Style::default().fg(theme::TEXT)),
-        Span::styled("█", Style::default().fg(theme::MAUVE)),
-    ]);
-    f.render_widget(Paragraph::new(text).block(block), rect);
+    f.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .wrap(Wrap { trim: true }),
+        rect,
+    );
+}
+
+/// The centered `c` action menu on the selected bead: every bead action in one
+/// small popup. j/k pick, Enter runs, Esc closes — keyboard-only (see the key
+/// dispatch in keys.rs).
+pub fn render_action_menu(f: &mut Frame, area: Rect, app: &App) {
+    use crate::app::ACTION_ITEMS;
+    let Some(menu) = app.action_menu.as_ref() else {
+        return;
+    };
+    let Some(b) = app.selected_bead() else {
+        return;
+    };
+    let h = ACTION_ITEMS.len() as u16 + 5; // content lines + both borders
+    let w = 38u16.min(area.width);
+    let h = h.min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + area.height.saturating_sub(h).saturating_sub(1) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, rect);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" actions · {} ", menu.bead),
+            Style::default()
+                .fg(theme::MAUVE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", truncate_soft(&b.title, 20)),
+            Style::default().fg(theme::OVERLAY1),
+        ),
+    ]));
+    lines.push(Line::raw(""));
+    for (i, (label, _)) in ACTION_ITEMS.iter().enumerate() {
+        let sel = i == menu.cursor;
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                if sel { "▶" } else { " " },
+                Style::default().fg(if sel { theme::MAUVE } else { theme::OVERLAY0 }),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                *label,
+                Style::default().fg(if sel { theme::TEXT } else { theme::OVERLAY1 }),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "  j/k pick · Enter run · Esc close",
+        Style::default().fg(theme::OVERLAY0),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::MAUVE))
+        .title(Span::styled(
+            " c ",
+            Style::default()
+                .fg(theme::MAUVE)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(Color::Reset));
+    f.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
@@ -490,39 +609,6 @@ pub fn render_launch_picker(
     y += 1;
     f.buffer_mut().set_string(inner.x, y, " Esc", key_style);
     f.buffer_mut().set_string(desc_x, y, "cancel", desc_style);
-}
-
-/// Status picker overlay: board statuses numbered 1-9 for a one-key retag.
-pub fn render_status_pick(f: &mut Frame, area: Rect, app: &App) {
-    let statuses = app.board_statuses();
-    let mut spans: Vec<Span> = Vec::new();
-    for (i, s) in statuses.iter().enumerate().take(9) {
-        spans.push(Span::styled(
-            format!(" {} ", i + 1),
-            Style::default().fg(theme::OVERLAY0),
-        ));
-        spans.push(Span::styled(
-            format!("{}  ", status_label(s)),
-            Style::default()
-                .fg(theme::status_color(s))
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    let w = area.width.min(74);
-    let rect = Rect::new(
-        area.x + (area.width.saturating_sub(w)) / 2,
-        area.y + area.height / 2,
-        w,
-        3,
-    );
-    f.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::MAUVE))
-        .title(" Set status - press 1-9 (Esc cancels) ")
-        .style(Style::default().bg(Color::Reset));
-    f.render_widget(Paragraph::new(Line::from(spans)).block(block), rect);
 }
 
 pub fn render_help(f: &mut Frame, area: Rect) {

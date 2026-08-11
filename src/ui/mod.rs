@@ -15,6 +15,8 @@ pub const SIDE_STACK_W: u16 = 14;
 
 pub fn render(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    // Drop the error toast once its deadline passes so it never lingers.
+    app.reap_toast();
     let area = f.area();
 
     // The Zoom view owns the whole terminal while open: the shell (activity
@@ -64,8 +66,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if app.show_help {
         widgets::render_help(f, area);
     }
-    if app.status_pick {
-        widgets::render_status_pick(f, area, app);
+    // The centered action menu is the top layer: it never stacks under the
+    // other overlays (opening a prompt from it closes it first).
+    if app.action_menu.is_some() {
+        widgets::render_action_menu(f, area, app);
+    }
+    // The error toast sits above everything so a mistake is unmissable; it is
+    // informational only — keys still reach the board and any key dismisses it.
+    if let Some(t) = app.error_toast.as_ref() {
+        widgets::render_error_toast(f, area, t);
     }
 }
 

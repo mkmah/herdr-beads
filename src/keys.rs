@@ -6,7 +6,7 @@ use crate::model::{Context, Focus, Surface};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-/// The status-bar footer for the current surface: the 5-8 keys valid right
+/// The status-bar footer for the current surface: the 5-9 keys valid right
 /// now in the current context/display mode. Keys that are inert in the current
 /// surface are omitted entirely (never greyed out) — Shift+K lists only where
 /// the Board can toggle List⇄Kanban, Space/L only in the Frontier, h/l only
@@ -20,18 +20,21 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Tab", "focus"),
             ("j/k", "move"),
             ("h/l", "columns"),
-            ("Shift+K", "back to list"),
+            ("v", "move card"),
+            ("Shift+K", "list"),
             ("z", "zoom"),
-            ("c", "claim"),
+            ("c", "actions"),
+            (":", "cmd"),
             ("?", "help"),
         ],
         Surface::BoardList => vec![
             ("Tab", "focus"),
             ("j/k", "move"),
+            ("v", "move card"),
             ("Shift+K", "kanban"),
             ("z", "zoom"),
-            ("c", "claim"),
-            ("a", "new"),
+            ("c", "actions"),
+            (":", "cmd"),
             ("/", "filter"),
             ("?", "help"),
         ],
@@ -41,13 +44,16 @@ pub fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("h/l", "fold"),
             ("Space/L", "launch"),
             ("z", "zoom"),
+            ("c", "actions"),
+            (":", "cmd"),
             ("C", "done/blocked"),
-            ("?", "help"),
         ],
         Surface::Maps => vec![
             ("Tab", "focus"),
             ("j/k", "move"),
             ("z", "zoom"),
+            ("c", "actions"),
+            (":", "cmd"),
             ("/", "filter"),
             ("?", "help"),
         ],
@@ -60,6 +66,7 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("j k ↑ ↓", "move selection (side: context · main: row)"),
         ("h l ← →", "kanban: column · frontier: fold a map"),
         ("Shift+K", "board: toggle list ⇄ kanban"),
+        ("v", "board: move mode — h/l (or ←→) retags the card's status (Esc exits)"),
         ("1-9", "jump to status group N (Board only)"),
         ("[ ]", "jump to prev / next status group (Board only)"),
         ("z / Enter", "zoom a bead's full Detail (z / Esc back)"),
@@ -69,17 +76,13 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
             "Enter · Ctrl+Enter",
             "in the launch picker: launch focused / keep the board (Esc cancels)",
         ),
-        ("c", "claim (in_progress + assign you)"),
-        ("x", "close (prompts for reason)"),
-        ("p", "set priority (0-4)"),
-        ("n", "add note (bd note)"),
-        ("m", "add comment (bd comment)"),
+        ("c", "centered action menu on the selected bead"),
         (
-            "a",
-            "new bead form (Tab: field · ←→: type/priority · Enter: create)",
+            ":",
+            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment",
         ),
-        ("e", "edit selected bead (reopens the form)"),
-        ("s", "set status (then pick 1-9)"),
+        ("a", "new bead form (until create moves behind the doors)"),
+        ("e", "edit selected bead (until edit moves behind the doors)"),
         ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
@@ -122,6 +125,11 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
                         return;
                     }
                 }
+                return;
+            }
+            // The action menu is keyboard-only: a click never moves the board
+            // selection underneath it.
+            if app.action_menu.is_some() {
                 return;
             }
             if app.launch_picker.is_some() {
@@ -180,16 +188,37 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent) {
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
-    // 1) Text prompt swallows everything.
+    // Any keypress clears the error toast early (it auto-dismisses on its own
+    // after TOAST_SECS); the key is not eaten, it dispatches as usual below.
+    app.dismiss_toast();
+
+    // 1) Text prompt swallows everything. The `/` filter is realtime: every
+    // keystroke re-applies it (see below), and it stays open until Esc — Enter
+    // just keeps the bar up (the filter is already live).
     if let Some(inp) = app.input.as_mut() {
         match key.code {
-            KeyCode::Enter => app.submit_input(),
+            KeyCode::Enter => {
+                if !matches!(inp.kind, InputKind::Filter) {
+                    app.submit_input();
+                }
+            }
             KeyCode::Esc => {
+                if matches!(inp.kind, InputKind::Filter) {
+                    app.clear_filter();
+                }
                 app.input = None;
             }
             KeyCode::Backspace => inp.backspace(),
             KeyCode::Char(c) => inp.push(c),
             _ => {}
+        }
+        // The filter bar's buffer is the live filter: sync it to the board on
+        // every edit so the board filters as you type, not on Enter.
+        if let Some(inp) = app.input.as_ref() {
+            if matches!(inp.kind, InputKind::Filter) {
+                app.filter = inp.buffer.clone();
+                app.ensure_selected();
+            }
         }
         return;
     }
@@ -258,14 +287,21 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    // 1d) Status picker: a digit sets the selected bead's status; anything else
-    // cancels. Placed ABOVE the Detail modal so an `s` pressed inside the modal
-    // (which arms status_pick) captures the next digit before the modal swallows
-    // it — the picker is a sub-overlay that stacks over the modal (eeo.8).
-    if app.status_pick {
+    // 1d) Centered action menu: j/k pick an action, Enter runs it, Esc closes.
+    // `c` toggles (closes what it opened); `:` jumps straight to the command
+    // bar. Every other key is swallowed so the board never moves underneath.
+    if app.action_menu.is_some() {
         match key.code {
-            KeyCode::Char(c @ '1'..='9') => app.pick_status((c as u8 - b'1') as usize),
-            _ => app.status_pick = false,
+            KeyCode::Char('j') | KeyCode::Down => app.menu_step(1),
+            KeyCode::Char('k') | KeyCode::Up => app.menu_step(-1),
+            KeyCode::Enter => app.run_menu_action(),
+            KeyCode::Esc => app.close_action_menu(),
+            KeyCode::Char('c') => app.close_action_menu(),
+            KeyCode::Char(':') => {
+                app.close_action_menu();
+                app.open_input(InputKind::Command);
+            }
+            _ => {}
         }
         return;
     }
@@ -274,10 +310,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     // board; j/k ↑/↓ PgUp/PgDn Home/End scroll it, q quits, y copies the shown
     // id, f cycles keyboard focus among the linked beads (Parent / Blocked by /
     // Blocks), and Enter jumps to the focused link (or engages focus on the
-    // first link if none is focused yet). The old modal's action keys
-    // (c/x/p/s/n/m/e) and the `d` toggle/dock are gone — bead actions land in
-    // herdr-beads-yqn.3.3 via the doors. Every other board-scoped key falls
-    // through inert so the board never moves behind the zoom.
+    // first link if none is focused yet). The per-key bead actions are gone —
+    // they live behind the doors (c menu / : bar) and the zoom swallows them.
+    // Every other board-scoped key falls through inert so the board never
+    // moves behind the zoom.
     if app.zoom.is_some() {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
@@ -311,8 +347,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    let sel = app.selected.clone();
-
     match key.code {
         // While a launch is in flight, quitting would kill the background
         // thread mid-send and the prompt would be dropped from the new
@@ -326,7 +360,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Esc => {
             // Esc never quits (use q) - it only backs out of a layer.
             // (The Zoom view's Esc is handled by the zoom branch above.)
-            if !app.filter.is_empty() {
+            if app.move_mode {
+                app.move_mode = false;
+                app.status_msg = "move mode off".into();
+            } else if !app.filter.is_empty() {
                 app.clear_filter();
             }
         }
@@ -335,8 +372,20 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Char('j') | KeyCode::Down => app.nav_vert(1),
         KeyCode::Char('k') | KeyCode::Up => app.nav_vert(-1),
-        KeyCode::Char('h') | KeyCode::Left => app.nav_horiz(-1),
-        KeyCode::Char('l') | KeyCode::Right => app.nav_horiz(1),
+        KeyCode::Char('h') | KeyCode::Left => {
+            if app.move_mode {
+                app.move_selected(-1);
+            } else {
+                app.nav_horiz(-1);
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if app.move_mode {
+                app.move_selected(1);
+            } else {
+                app.nav_horiz(1);
+            }
+        }
         KeyCode::Home => app.nav_vert(i32::MIN / 2),
         KeyCode::Char('G') | KeyCode::End => app.nav_vert(i32::MAX / 2),
 
@@ -360,34 +409,16 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
         // Shift+K toggles the Board display mode (List ⇄ Kanban).
         KeyCode::Char('K') => app.toggle_display(),
-        KeyCode::Char('c') => app.claim_selected(),
-        KeyCode::Char('x') => {
-            if let Some(id) = sel {
-                app.open_input(InputKind::CloseReason(id));
-            }
-        }
-        KeyCode::Char('n') => {
-            if let Some(id) = sel {
-                app.open_input(InputKind::Note(id));
-            }
-        }
-        KeyCode::Char('m') => {
-            if let Some(id) = sel {
-                app.open_input(InputKind::Comment(id));
-            }
-        }
-        KeyCode::Char('p') => {
-            if let Some(id) = sel {
-                app.open_input(InputKind::Priority(id));
-            }
-        }
+
+        // The action doors: `c` opens the centered action menu on the selected
+        // bead, `:` opens the command bar. The per-key action dispatches
+        // (c claim, x close, p priority, s status, n note, m comment) are gone
+        // — every action goes through the doors now.
+        KeyCode::Char('c') => app.open_action_menu(),
+        KeyCode::Char(':') => app.open_input(InputKind::Command),
+        KeyCode::Char('v') => app.toggle_move_mode(),
         KeyCode::Char('a') => app.open_create_form(),
         KeyCode::Char('e') => app.open_edit_form(),
-        KeyCode::Char('s') => {
-            if app.selected.is_some() {
-                app.status_pick = true;
-            }
-        }
         KeyCode::Char('F') => app.focus_status(),
 
         KeyCode::Char('/') => app.open_input(InputKind::Filter),
@@ -418,8 +449,52 @@ mod tests {
         App::base(Mode::Popup, Scope::Repo)
     }
 
+    fn key(c: KeyCode) -> KeyEvent {
+        use ratatui::crossterm::event::KeyModifiers;
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
     fn key_labels(a: &App) -> Vec<&'static str> {
         footer_hints(a).into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn filter_applies_realtime_and_stays_open_until_esc() {
+        use crate::bd::types::Bead;
+        let mut a = app();
+        a.beads = vec![
+            Bead {
+                id: "a".into(),
+                title: "alpha bead".into(),
+                status: "open".into(),
+                ..Default::default()
+            },
+            Bead {
+                id: "b".into(),
+                title: "beta bead".into(),
+                status: "open".into(),
+                ..Default::default()
+            },
+        ];
+        a.context = Context::Board;
+        handle_key(&mut a, key(KeyCode::Char('/')));
+        assert!(a.input.is_some(), "/ opens the filter bar");
+        // Two keystrokes filter as you type — no Enter needed.
+        handle_key(&mut a, key(KeyCode::Char('a')));
+        handle_key(&mut a, key(KeyCode::Char('l')));
+        assert_eq!(a.filter, "al", "the buffer is the live filter");
+        let alpha = a.beads.iter().find(|b| b.id == "a").unwrap();
+        let beta = a.beads.iter().find(|b| b.id == "b").unwrap();
+        assert!(a.passes_filter(alpha), "alpha matches 'al'");
+        assert!(!a.passes_filter(beta), "beta does not match 'al'");
+        // Enter keeps the bar open: the filter is already live and editable.
+        handle_key(&mut a, key(KeyCode::Enter));
+        assert!(a.input.is_some(), "Enter keeps the filter bar open");
+        assert_eq!(a.filter, "al");
+        // Esc clears the active filter and closes the bar.
+        handle_key(&mut a, key(KeyCode::Esc));
+        assert!(a.input.is_none(), "Esc closes the bar");
+        assert_eq!(a.filter, "", "Esc clears the filter");
     }
 
     #[test]
@@ -429,13 +504,14 @@ mod tests {
         a.display = DisplayMode::List;
         let keys = key_labels(&a);
         assert!(keys.contains(&"Shift+K"), "board can toggle List→Kanban");
+        assert!(keys.contains(&"v"), "board move mode is listed");
         assert!(keys.contains(&"/"), "list filtering is live");
         assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in the list");
         assert!(!keys.contains(&"C"), "done/blocked is Frontier-only");
         assert!(
-            (5..=8).contains(&footer_hints(&a).len()),
-            "footer stays 5-8 keys, got {}",
+            (5..=9).contains(&footer_hints(&a).len()),
+            "footer stays 5-9 keys, got {}",
             footer_hints(&a).len()
         );
     }
@@ -452,7 +528,7 @@ mod tests {
             "still lists the way back to list"
         );
         assert!(!keys.contains(&"Space/L"), "launch is Frontier-only");
-        assert!((5..=8).contains(&footer_hints(&a).len()));
+        assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 
     #[test]
@@ -464,8 +540,9 @@ mod tests {
         assert!(keys.contains(&"h/l"), "frontier folds maps on h/l");
         assert!(keys.contains(&"C"), "done/blocked is a frontier key");
         assert!(!keys.contains(&"Shift+K"), "no List⇄Kanban in frontier");
+        assert!(!keys.contains(&"v"), "move mode is board-only");
         assert!(!keys.contains(&"a"), "new-bead key is board-scoped");
-        assert!((5..=8).contains(&footer_hints(&a).len()));
+        assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 
     #[test]
@@ -478,7 +555,7 @@ mod tests {
         assert!(!keys.contains(&"Space/L"), "no launch in the map index");
         assert!(!keys.contains(&"h/l"), "no horizontal axis in maps");
         assert!(!keys.contains(&"C"));
-        assert!((5..=8).contains(&footer_hints(&a).len()));
+        assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 
     #[test]
@@ -504,6 +581,31 @@ mod tests {
         let frontier = key_labels(&a);
         assert_ne!(board, frontier, "footer must follow the context");
         assert!(frontier.contains(&"Space/L") && board.contains(&"Shift+K"));
+    }
+
+    #[test]
+    fn footer_lists_the_action_doors_on_every_surface() {
+        for context in [Context::Board, Context::Frontier, Context::Maps] {
+            let mut a = app();
+            a.context = context;
+            let keys = key_labels(&a);
+            assert!(
+                keys.contains(&"c") && keys.contains(&":"),
+                "{context:?} footer must list the c menu and : bar, got {keys:?}"
+            );
+        }
+        // The doors replace the per-key action verbs in the help, not just the
+        // footer: claim/close/priority/status/note/comment are no longer keys.
+        for gone in ["x", "p", "s", "n", "m"] {
+            assert!(
+                !help_lines().iter().any(|(k, _)| *k == gone),
+                "the {gone} per-key action must be gone from help"
+            );
+        }
+        assert!(
+            help_lines().iter().any(|(k, _)| *k == ":"),
+            "the : command bar is documented in help"
+        );
     }
 
     #[test]
