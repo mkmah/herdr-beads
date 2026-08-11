@@ -28,8 +28,8 @@ A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](htt
 - **Two surfaces from the same binary**, each a single toggle key:
   - **Docked sidebar**: pinned to the left of the tab, narrowed to a sidebar column.
   - **Floating popup**: a wide, full board over your layout.
-- **Real edits, straight to `bd`**: claim, close (with a required reason), set priority, add a note (`bd note`) or a comment (`bd comment`), and a full create form.
-- **Rich create form** (`a`): Type, Priority, Title, Description, Assignee, Parent epic, Labels, and a start-in-backlog toggle. Every field `bd create` supports.
+- **Real edits, straight to `bd`**: claim, close (with a required reason), set priority, add a note (`bd note`) or a comment (`bd comment`), and a create/edit flow.
+- **Create & edit from the doors**: `:create` / `:edit` or the `c` menu opens a compact centered flow (Type, Priority, Title, Description, Assignee, Parent epic, Labels, and a start-in-backlog toggle) that keeps the board visible. Every field `bd create` supports.
 - **Types at a glance**: each row carries a type tag (epic, bug `B`, feature `F`, chore `C`, spike `S`, story `Y`, decision `D`, task), colored so epics stand out.
 - **Detail everywhere** (`d` or `Enter`): description, dependencies, notes, and counts, enriched by `bd show`. It renders below the list in a narrow sidebar, beside it when wide, or as a modal.
 - **Repo-scoped automatically**: the board reads the `bd` database of the herdr window's project. `g` flips to `--global` if you run a shared-server bd database.
@@ -55,7 +55,7 @@ Mouse works everywhere; every action also has a key.
 | `p` | set priority (0 to 4) |
 | `n` | add a note (`bd note`) |
 | `m` | add a comment (`bd comment`) |
-| `a` | open the new-bead form |
+| `:create` | open the compact new-bead flow (`:edit` prefills the selected bead) |
 | `o` | table: cycle sort (status, priority, changed) |
 | `/` | filter. `Esc` clears it |
 | `g` | scope: repo or global |
@@ -64,7 +64,7 @@ Mouse works everywhere; every action also has a key.
 | `?` | key help overlay |
 | `q` | quit. `Esc` only backs out a layer, it never quits |
 
-**Create form** (`a`): `Tab` and arrows-up/down move between fields, arrows-left/right cycle Type, Priority, and Parent epic, `Space` toggles start-deferred, `Enter` creates, `Esc` cancels.
+**Create & edit flow** (`:create`, `:edit`, or the `c` menu): a compact centered form. `Tab` and arrows-up/down move between fields, arrows-left/right cycle Type, Priority, and Parent epic, `Space` toggles start-deferred, `Enter` creates (or saves the edit), `Esc` cancels. The board stays visible behind it throughout.
 
 ## Install
 

@@ -79,8 +79,8 @@ impl Hits {
 
 /// The centered `c` action menu's items, in order. Every item maps to the same
 /// App mutation its `:` verb does (claim → `:claim`, close → `:close <reason>`,
-/// status → `:status <status>`, etc.). Create/edit/launch join the doors in
-/// later tickets (herdr-beads-yqn.3.4 / .3.5).
+/// status → `:status <status>`, etc.). Create/edit open the compact form; the
+/// wayfinder launch lands in herdr-beads-yqn.3.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Claim,
@@ -89,6 +89,8 @@ pub enum MenuAction {
     Priority,
     Note,
     Comment,
+    Create,
+    Edit,
 }
 
 pub const ACTION_ITEMS: &[(&str, MenuAction)] = &[
@@ -98,6 +100,8 @@ pub const ACTION_ITEMS: &[(&str, MenuAction)] = &[
     ("Set priority", MenuAction::Priority),
     ("Add note", MenuAction::Note),
     ("Add comment", MenuAction::Comment),
+    ("Create", MenuAction::Create),
+    ("Edit", MenuAction::Edit),
 ];
 
 /// The open `c` action menu: the bead it opened on and the selected item. The
@@ -129,6 +133,10 @@ pub enum Cmd {
     Status(String),
     Note,
     Comment,
+    /// `:create` — open the compact create flow (no selection needed).
+    Create,
+    /// `:edit` — open the edit flow prefilled from the selected bead.
+    Edit,
 }
 
 /// Parse `0-4` into a priority, shared by the `:priority <n>` verb and the
@@ -168,6 +176,8 @@ pub fn parse_command(raw: &str) -> Result<Cmd, String> {
         }
         "note" => Ok(Cmd::Note),
         "comment" => Ok(Cmd::Comment),
+        "create" => Ok(Cmd::Create),
+        "edit" => Ok(Cmd::Edit),
         other => Err(format!("unknown command: :{other}")),
     }
 }
@@ -826,9 +836,9 @@ impl App {
         }
     }
 
-    /// Run the action menu's selected item. Claim dispatches directly; every
-    /// other item opens its bottom-bar prompt (which validates and dispatches
-    /// on submit) — the same mutation its `:` verb runs.
+    /// Run the action menu's selected item. Claim, create, and edit dispatch
+    /// directly; every other item opens its bottom-bar prompt (which validates
+    /// and dispatches on submit) — the same mutation its `:` verb runs.
     pub fn run_menu_action(&mut self) {
         let Some(id) = self.selected.clone() else {
             self.close_action_menu();
@@ -843,18 +853,16 @@ impl App {
             self.close_action_menu();
             return;
         };
-        let prompt = match action {
-            MenuAction::Claim => None, // claim needs no input: dispatch directly
-            MenuAction::Close => Some(InputKind::CloseReason(id)),
-            MenuAction::Status => Some(InputKind::Status(id)),
-            MenuAction::Priority => Some(InputKind::Priority(id)),
-            MenuAction::Note => Some(InputKind::Note(id)),
-            MenuAction::Comment => Some(InputKind::Comment(id)),
-        };
         self.close_action_menu();
-        match prompt {
-            Some(kind) => self.open_input(kind),
-            None => self.claim_selected(),
+        match action {
+            MenuAction::Claim => self.claim_selected(),
+            MenuAction::Create => self.open_create_form(),
+            MenuAction::Edit => self.open_edit_form(),
+            MenuAction::Close => self.open_input(InputKind::CloseReason(id)),
+            MenuAction::Status => self.open_input(InputKind::Status(id)),
+            MenuAction::Priority => self.open_input(InputKind::Priority(id)),
+            MenuAction::Note => self.open_input(InputKind::Note(id)),
+            MenuAction::Comment => self.open_input(InputKind::Comment(id)),
         }
     }
 
@@ -1203,20 +1211,29 @@ impl App {
 
     /// Dispatch a `:` command-bar line: the same mutations the `c` menu runs,
     /// plus the verb's own inline arguments. Unknown verbs and bad arguments
-    /// land as an error toast with no side effects.
+    /// land as an error toast with no side effects. `:create` needs no
+    /// selection; every other verb is bead-scoped and hints when none is
+    /// selected.
     fn dispatch_command(&mut self, line: &str) {
-        let Some(id) = self.selected.clone() else {
-            self.show_error("no selected bead");
-            return;
-        };
         match parse_command(line) {
             Err(err) => self.show_error(err),
-            Ok(Cmd::Claim) => self.claim_selected(),
-            Ok(Cmd::Close { reason }) => self.apply_close(&id, &reason),
-            Ok(Cmd::Priority(p)) => self.apply_priority(&id, p),
-            Ok(Cmd::Status(status)) => self.apply_status_input(&id, &status),
-            Ok(Cmd::Note) => self.open_input(InputKind::Note(id)),
-            Ok(Cmd::Comment) => self.open_input(InputKind::Comment(id)),
+            Ok(Cmd::Create) => self.open_create_form(),
+            Ok(verb) => {
+                let Some(id) = self.selected.clone() else {
+                    self.show_error("no selected bead");
+                    return;
+                };
+                match verb {
+                    Cmd::Edit => self.open_edit_form(),
+                    Cmd::Claim => self.claim_selected(),
+                    Cmd::Close { reason } => self.apply_close(&id, &reason),
+                    Cmd::Priority(p) => self.apply_priority(&id, p),
+                    Cmd::Status(status) => self.apply_status_input(&id, &status),
+                    Cmd::Note => self.open_input(InputKind::Note(id)),
+                    Cmd::Comment => self.open_input(InputKind::Comment(id)),
+                    Cmd::Create => unreachable!("handled above"),
+                }
+            }
         }
     }
 
@@ -2059,6 +2076,10 @@ mod tests {
         );
         assert_eq!(parse_command("note"), Ok(Cmd::Note));
         assert_eq!(parse_command("comment"), Ok(Cmd::Comment));
+        assert_eq!(parse_command("create"), Ok(Cmd::Create));
+        assert_eq!(parse_command("  CREATE  "), Ok(Cmd::Create));
+        assert_eq!(parse_command("edit"), Ok(Cmd::Edit));
+        assert_eq!(parse_command("  Edit "), Ok(Cmd::Edit));
     }
 
     #[test]
@@ -2160,6 +2181,247 @@ mod tests {
             app.error_toast
         );
         assert!(app.input.is_none());
+    }
+
+    // ---- create & edit from the doors (yqn.3.4) ----------------------------
+
+    #[test]
+    fn colon_create_opens_the_flow_even_without_a_selection() {
+        // `:create` is the one verb that does not need a selected bead — a new
+        // bead can be made on an empty board.
+        let mut app = command_app(None);
+        app.dispatch_command("create");
+        let f = app.create_form.as_ref().expect(":create opens the flow");
+        assert!(f.edit_id.is_none(), "create is a new bead");
+        assert!(app.error_toast.is_none(), "no hint for a valid verb");
+    }
+
+    #[test]
+    fn colon_create_flows_through_the_bar_key_seam() {
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        handle_key(&mut app, key(KeyCode::Char(':')));
+        for c in "create".chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.input.is_none(), "the bar closes on submit");
+        let f = app.create_form.as_ref().expect("create opens from the bar");
+        assert!(f.edit_id.is_none());
+    }
+
+    #[test]
+    fn colon_edit_prefills_the_flow_from_the_selected_bead() {
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut b = bead("a", "open");
+        b.title = "Edit me".into();
+        b.description = "the body".into();
+        b.owner = Some("alice".into());
+        b.priority = 1;
+        app.beads = vec![b];
+        app.selected = Some("a".into());
+        app.dispatch_command("edit");
+        let f = app.create_form.as_ref().expect(":edit opens the flow");
+        assert_eq!(f.edit_id.as_deref(), Some("a"), "edit targets the bead");
+        assert_eq!(f.title, "Edit me");
+        assert_eq!(f.description, "the body");
+        assert_eq!(f.assignee, "alice");
+        assert_eq!(f.priority, 1);
+        assert!(!f.deferred, "open stays non-deferred");
+    }
+
+    #[test]
+    fn colon_edit_without_a_selection_hints() {
+        let mut app = command_app(None);
+        app.dispatch_command("edit");
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg == "no selected bead"),
+            ":edit needs a bead to prefill, got: {:?}",
+            app.error_toast
+        );
+        assert!(app.create_form.is_none());
+    }
+
+    #[test]
+    fn menu_create_and_edit_open_the_flow() {
+        use crate::keys::handle_key;
+        // Locate the items by action, not hardcoded index, so reordering the
+        // menu never silently breaks this test.
+        let create_idx = ACTION_ITEMS
+            .iter()
+            .position(|(_, a)| *a == MenuAction::Create)
+            .expect("menu lists Create");
+        let edit_idx = ACTION_ITEMS
+            .iter()
+            .position(|(_, a)| *a == MenuAction::Edit)
+            .expect("menu lists Edit");
+        let mut app = menu_app("a");
+        app.menu_step(create_idx as i32);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.action_menu.is_none(), "menu closes when the action runs");
+        let f = app.create_form.as_ref().expect("create opens from the menu");
+        assert!(f.edit_id.is_none(), "menu create is a new bead");
+        // Edit prefills the selected bead.
+        let mut app = menu_app("a");
+        app.menu_step(edit_idx as i32);
+        handle_key(&mut app, key(KeyCode::Enter));
+        let f = app.create_form.as_ref().expect("edit opens from the menu");
+        assert_eq!(f.edit_id.as_deref(), Some("a"));
+        assert_eq!(f.title, "title-a");
+    }
+
+    #[test]
+    fn esc_cancels_the_flow_without_writing() {
+        use crate::keys::handle_key;
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        assert!(app.create_form.is_some());
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.create_form.is_none(), "Esc cancels the flow");
+        assert_eq!(app.beads.len(), 2, "the board is untouched");
+        assert_eq!(app.status_msg, "", "no write message");
+        assert!(app.error_toast.is_none(), "cancel is silent");
+    }
+
+    #[test]
+    fn create_requires_a_title_and_keeps_the_flow_open() {
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        // Enter with an empty title: the same validation the form had before,
+        // surfaced as a toast with the flow still open for correction.
+        app.submit_create_form();
+        assert!(
+            app.create_form.is_some(),
+            "an empty title must keep the flow open"
+        );
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")),
+            "got: {:?}",
+            app.error_toast
+        );
+        assert_eq!(app.beads.len(), 2, "nothing was created");
+    }
+
+    #[test]
+    fn esc_cancels_the_edit_flow_without_writing() {
+        use crate::keys::handle_key;
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let b = bead("a", "open");
+        app.beads = vec![b];
+        app.selected = Some("a".into());
+        app.dispatch_command("edit");
+        assert!(app.create_form.is_some(), "the edit flow opens");
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.create_form.is_none(), "Esc cancels the edit");
+        assert_eq!(app.beads.len(), 1, "the board is untouched");
+        assert_eq!(app.status_msg, "", "no write message");
+        assert!(app.error_toast.is_none(), "cancel is silent");
+    }
+
+    #[test]
+    fn edit_requires_a_title_and_keeps_the_flow_open() {
+        // Same validation seam as create, on the update path: an emptied title
+        // must refuse to submit (no bd update) and keep the flow open.
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let b = bead("a", "open");
+        app.beads = vec![b];
+        app.selected = Some("a".into());
+        app.dispatch_command("edit");
+        app.create_form.as_mut().unwrap().title.clear();
+        app.submit_create_form();
+        assert!(
+            app.create_form.is_some(),
+            "an emptied title must keep the edit flow open"
+        );
+        assert!(
+            app.error_toast.as_ref().is_some_and(|t| t.msg.contains("title required")),
+            "got: {:?}",
+            app.error_toast
+        );
+        assert_eq!(app.beads.len(), 1, "nothing was written");
+    }
+
+    #[test]
+    fn create_form_renders_compact_and_centered_leaving_the_board_visible() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = command_app(Some("a"));
+        app.dispatch_command("create");
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        // Every field is still on screen...
+        for want in [
+            "New bead",
+            "what needs doing?",
+            "optional details / acceptance",
+            "unassigned",
+            "comma,separated",
+            "start deferred",
+        ] {
+            assert!(text.contains(want), "create form missing {want}");
+        }
+        // ...and the shell stays visible around it: the top activity bar and
+        // the bottom status bar still render, and a board bead row (title-a)
+        // sits above the centered box, so the flow is not full-screen.
+        let top: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .take(80)
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            top.contains("Board · List"),
+            "activity bar must stay visible, got: {top:?}"
+        );
+        assert!(
+            text.contains("title-a"),
+            "a board row must stay visible behind the form"
+        );
+        let bottom: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .skip(80 * 23)
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            bottom.contains("z zoom"),
+            "status bar must stay visible under the form, got: {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn edit_form_renders_prefilled_from_the_selected_bead() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = App::base(Mode::Popup, Scope::Repo);
+        let mut b = bead("a", "open");
+        b.title = "The one to fix".into();
+        app.beads = vec![b];
+        app.selected = Some("a".into());
+        app.dispatch_command("edit");
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Edit bead"), "edit mode labelled");
+        assert!(
+            text.contains("The one to fix"),
+            "the flow prefills the bead's title"
+        );
     }
 
     #[test]
@@ -2269,6 +2531,8 @@ mod tests {
             "Set priority",
             "Add note",
             "Add comment",
+            "Create",
+            "Edit",
         ] {
             assert!(text.contains(item), "menu missing {item}");
         }
@@ -2500,7 +2764,7 @@ mod tests {
         assert_eq!(app.focus, before_focus);
         assert_eq!(app.filter, before_filter, "board filter untouched");
         assert_eq!(app.collapsed, before_collapsed);
-        assert!(app.create_form.is_none(), "a/e must not open a form");
+        assert!(app.create_form.is_none(), "the doors must not open a form under the zoom");
         assert!(app.action_menu.is_none(), "c must not open a menu");
         assert!(app.input.is_none(), ": must not open the command bar");
         assert!(!app.should_quit, "q-quit stays out of the inert set");

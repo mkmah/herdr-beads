@@ -84,7 +84,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  no beads - press a to create, g for global scope",
+            "  no beads - :create to start one, g for global scope",
             Style::default().fg(theme::OVERLAY0),
         )));
         ids.push(None);

@@ -79,10 +79,8 @@ pub fn help_lines() -> Vec<(&'static str, &'static str)> {
         ("c", "centered action menu on the selected bead"),
         (
             ":",
-            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment",
+            "command bar — :claim · :close <reason> · :priority 0-4 · :status <status> · :note · :comment · :create · :edit",
         ),
-        ("a", "new bead form (until create moves behind the doors)"),
-        ("e", "edit selected bead (until edit moves behind the doors)"),
         ("F", "focus: show only this status group"),
         ("/", "filter  (Esc clears it)"),
         ("g", "toggle scope repo ⇄ global"),
@@ -412,13 +410,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
 
         // The action doors: `c` opens the centered action menu on the selected
         // bead, `:` opens the command bar. The per-key action dispatches
-        // (c claim, x close, p priority, s status, n note, m comment) are gone
-        // — every action goes through the doors now.
+        // (c claim, x close, p priority, s status, n note, m comment, a create,
+        // e edit) are gone — every action goes through the doors now.
         KeyCode::Char('c') => app.open_action_menu(),
         KeyCode::Char(':') => app.open_input(InputKind::Command),
         KeyCode::Char('v') => app.toggle_move_mode(),
-        KeyCode::Char('a') => app.open_create_form(),
-        KeyCode::Char('e') => app.open_edit_form(),
         KeyCode::Char('F') => app.focus_status(),
 
         KeyCode::Char('/') => app.open_input(InputKind::Filter),
@@ -541,7 +537,7 @@ mod tests {
         assert!(keys.contains(&"C"), "done/blocked is a frontier key");
         assert!(!keys.contains(&"Shift+K"), "no List⇄Kanban in frontier");
         assert!(!keys.contains(&"v"), "move mode is board-only");
-        assert!(!keys.contains(&"a"), "new-bead key is board-scoped");
+        assert!(!keys.contains(&"a"), "create is a door (:create / c menu), not a key");
         assert!((5..=9).contains(&footer_hints(&a).len()));
     }
 

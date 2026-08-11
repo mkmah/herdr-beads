@@ -299,12 +299,22 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
     use crate::form::{
         F_ASSIGNEE, F_BACKLOG, F_DESC, F_EPIC, F_LABELS, F_PRIORITY, F_TITLE, F_TYPE,
     };
-    let rect = centered_rect(68, 84, area);
+    // A compact centered popup, not a full-screen overlay: the box hugs its
+    // content (10 rows + borders) so the board stays visible around it while a
+    // bead is created or edited.
+    let box_w = 62u16.min(area.width.saturating_sub(2)).max(20);
+    let box_h = 12u16.min(area.height).max(3);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(box_w) / 2,
+        area.y + area.height.saturating_sub(box_h) / 2,
+        box_w,
+        box_h,
+    );
     f.render_widget(Clear, rect);
     let title = if form.edit_id.is_some() {
-        " Edit bead - Tab/↑↓ field · ←→ choose · Space toggle · Enter save · Esc cancel "
+        " Edit bead - Enter save · Esc cancel "
     } else {
-        " New bead - Tab/↑↓ field · ←→ choose · Space toggle · Enter create · Esc cancel "
+        " New bead - Enter create · Esc cancel "
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -367,7 +377,6 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::raw(""),
         Line::from(vec![
             label(F_TITLE, "Title"),
             text(&form.title, "what needs doing?"),
@@ -378,7 +387,6 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
             text(&form.description, "optional details / acceptance"),
             Span::styled(cursor(F_DESC), Style::default().fg(theme::MAUVE)),
         ]),
-        Line::raw(""),
         Line::from(vec![
             label(F_ASSIGNEE, "Assignee"),
             text(&form.assignee, "unassigned"),
@@ -396,7 +404,6 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
             text(&form.labels, "comma,separated"),
             Span::styled(cursor(F_LABELS), Style::default().fg(theme::MAUVE)),
         ]),
-        Line::raw(""),
         Line::from(vec![
             label(F_BACKLOG, "Backlog"),
             Span::styled(
@@ -408,6 +415,11 @@ pub fn render_create_form(f: &mut Frame, area: Rect, form: &CreateForm) {
                 }),
             ),
         ]),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "  Tab/↑↓ field · ←→ choose · Space toggle",
+            Style::default().fg(theme::OVERLAY0),
+        )),
     ];
     f.render_widget(
         Paragraph::new(lines)
