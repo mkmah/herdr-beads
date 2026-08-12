@@ -18,7 +18,7 @@ use crate::config::Surface;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Resolve the herdr binary the same way bd's bridge resolves bd: an explicit
 /// HERDR_BIN_PATH wins, then the common Homebrew/usr locations, then PATH.
@@ -252,6 +252,7 @@ pub fn copy_command(text: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn spawn_pbcopy(text: &str) -> Result<()> {
     use std::io::Write;
+    use std::process::Stdio;
     let mut child = Command::new("pbcopy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
