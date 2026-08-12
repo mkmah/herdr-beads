@@ -7,7 +7,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 <p align="center">
-  <a href="#install">install</a> ·
+  <a href="#quick-start">quick start</a> ·
   <a href="#features">features</a> ·
   <a href="#keys">keys</a> ·
   <a href="#keybindings">keybindings</a> ·
@@ -18,6 +18,43 @@
 A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](https://herdr.dev). Your `bd` issues as a **List** or a **Kanban**, with a side stack of contexts (Board · Frontier · Maps), docked as a narrow sidebar beside your agents or floating as a full-screen popup. One small Rust/ratatui binary: keyboard-first, mouse-optional, and transparent so your terminal shows through.
 
 `bd` is where the work lives; herdr-beads is the window onto it. Cards are `bd` issues, columns are `bd` statuses, and every edit runs a `bd` command. The board never invents its own store.
+
+## Quick start
+
+**Prerequisites.** You need all three on your `PATH`:
+
+- [**herdr**](https://herdr.dev) **0.7.0+** (0.7.5+ recommended — loads the plugin in every session automatically)
+- a **Rust toolchain** (the plugin builds from source on install)
+- [**`bd`**](https://github.com/steveyegge/beads) **(beads)**, with at least one repo that already has a `.beads/` database (`bd` tracks issues per-repo). Run `bd list` in your project to confirm there are issues to show.
+
+**1. Install the plugin.**
+
+```bash
+herdr plugin install mkmah/herdr-beads
+```
+
+Plugins load at server start, so restart your herdr server afterward (a `herdr server live-handoff`, then reattach). On 0.7.5+ it is then available in every session.
+
+**2. Bind the two surfaces** in `~/.config/herdr/config.toml` (the herdr prefix is `ctrl+b`) — see [Keybindings](#keybindings) for the full block:
+
+```toml
+[[keys.command]]
+key = "prefix+shift+b"          # toggle the docked beads sidebar
+type = "plugin_action"
+command = "herdr-beads.open-dock"
+```
+
+**3. Open it.** Press your toggle key, or run **Beads: toggle dock** / **Beads: open floating board** from herdr's command palette. You'll land on the **Board** — your `bd` issues grouped under status headings (open, in progress, blocked, …), one bead per row with a priority chip and a type glyph.
+
+**4. Try the keys.** `j`/`k` move, `z` (or `Enter`) zooms a bead's full detail, `c` opens the action menu, `?` lists every key. That's enough to drive the whole board.
+
+**Sanity check (no herdr needed).** The bd bridge is fully testable headless — point the binary at any beads repo:
+
+```bash
+cargo test                                                       # unit tests
+cd /path/to/a/repo/with/beads
+/path/to/herdr-beads/target/release/herdr-beads --selftest       # prints the board · frontier · maps
+```
 
 ## Features
 
@@ -89,17 +126,9 @@ Mouse works everywhere; every action also has a key. The footer always shows the
 | `Enter` | jump to the focused linked bead (or engage focus) |
 | `y` | copy the shown bead's id |
 
-## Install
+## Local development
 
-Requires **herdr 0.7.0 or newer** (0.7.5+ is recommended so the plugin loads in every session automatically), a **Rust toolchain** (the plugin builds from source on install), and **`bd`** ([beads](https://github.com/steveyegge/beads)) on your `PATH`.
-
-```bash
-herdr plugin install mkmah/herdr-beads
-```
-
-Plugins load at server start, so after installing, restart your herdr server (a `herdr server live-handoff`, then reattach) to activate it. On 0.7.5+ it is then available in every session.
-
-Developing locally? Clone and link it instead:
+Clone and link it instead of installing from the registry:
 
 ```bash
 git clone https://github.com/mkmah/herdr-beads
@@ -123,7 +152,7 @@ type = "plugin_action"
 command = "herdr-beads.open-board"
 ```
 
-Both keys toggle: press to open, press again to close. The floating popup is session-modal, so while it is focused it grabs all keys. Dismiss it with `q` or `Esc`; the toggle key closes it from any other pane.
+Both keys toggle: press to open, press again to close. The floating popup is session-modal, so while it is focused it grabs all keys. Dismiss it with `q` (the only quit key; `Esc` only backs out of a layer and never quits); the toggle key also closes it from any other pane.
 
 The plugin also exposes its actions in herdr's command palette: **Beads: toggle dock**, **Beads: open floating board**, and **Beads: redeploy panes** (closes every beads pane so they respawn on a fresh build).
 
@@ -150,19 +179,6 @@ The plugin also exposes its actions in herdr's command palette: **Beads: toggle 
 - **Keybindings** live in `~/.config/herdr/config.toml` (see above).
 - **Scope**: `g` toggles between the window's repo `.beads` and `bd --global`. Global requires a bd shared-server database (`BEADS_DOLT_SHARED_SERVER=1`); without one the board says so and stays on repo scope.
 - **Theme**: a fixed Catppuccin-Macchiato accent palette on a transparent background, so it blends with any terminal theme.
-
-## Verify without herdr
-
-The board's TUI needs a real terminal, but the bd bridge is fully testable headless:
-
-```bash
-cargo test                                            # parser unit tests
-cd /path/to/a/repo/with/beads
-/path/to/herdr-beads/target/release/herdr-beads --selftest            # repo scope
-/path/to/herdr-beads/target/release/herdr-beads --selftest --global   # global scope
-```
-
-`--selftest` prints the grouped board, the frontier index, and the maps index as plain text — the same data the three contexts render.
 
 ## Uninstall
 
