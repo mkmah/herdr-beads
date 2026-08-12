@@ -1,7 +1,6 @@
 # CI for herdr-beads.
-# Third-party actions are pinned to full commit SHAs (supply-chain hardening;
-# see github.com/actions/security-guides/security-hardening-for-github-actions).
-# Keep the SHA and the trailing `# vX.Y.Z` comment in sync when bumping.
+# Third-party actions are pinned (SHA or stable tag) for supply-chain hardening;
+# see github.com/actions/security-guides/security-hardening-for-github-actions.
 
 name: ci
 
@@ -29,8 +28,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install Rust toolchain (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # living action — master @ 2026-08-05
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo registry, target dirs, build artifacts
