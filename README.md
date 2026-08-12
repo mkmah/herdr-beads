@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/mkmah/herdr-beads/actions/workflows/ci.yml/badge.svg)](https://github.com/mkmah/herdr-beads/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-edition%202021-orange.svg)
-![herdr 0.7+](https://img.shields.io/badge/herdr-0.7%2B-8a2be2)
+![herdr 0.8+](https://img.shields.io/badge/herdr-0.8%2B-8a2be2)
 ![platforms: linux, macOS](https://img.shields.io/badge/platforms-linux%2C%20macOS-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
@@ -23,7 +23,7 @@ A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](htt
 
 **Prerequisites.** You need all three on your `PATH`:
 
-- [**herdr**](https://herdr.dev) **0.7.0+** (0.7.5+ recommended — loads the plugin in every session automatically)
+- [**herdr**](https://herdr.dev) **0.8.0+** (loads the plugin in every session automatically)
 - a **Rust toolchain** (the plugin builds from source on install)
 - [**`bd`**](https://github.com/steveyegge/beads) **(beads)**, with at least one repo that already has a `.beads/` database (`bd` tracks issues per-repo). Run `bd list` in your project to confirm there are issues to show.
 
@@ -33,7 +33,7 @@ A [beads](https://github.com/steveyegge/beads) (`bd`) task board for [herdr](htt
 herdr plugin install mkmah/herdr-beads
 ```
 
-Plugins load at server start, so restart your herdr server afterward (a `herdr server live-handoff`, then reattach). On 0.7.5+ it is then available in every session.
+Plugins load at server start, so restart your herdr server afterward (a `herdr server live-handoff`, then reattach). It is then available in every session.
 
 **2. Bind the two surfaces** in `~/.config/herdr/config.toml` (the herdr prefix is `ctrl+b`) — see [Keybindings](#keybindings) for the full block:
 

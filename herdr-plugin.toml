@@ -10,7 +10,7 @@
 id = "herdr-beads"
 name = "herdr-beads"
 version = "0.1.0"
-min_herdr_version = "0.7.0"
+min_herdr_version = "0.8.0"
 description = "A beads (bd) board for herdr: a side-stack shell (Board / Frontier / Maps) over your bd issues, docked or floating."
 platforms = ["linux", "macos"]
 
