@@ -2,5 +2,12 @@
 **/*.rs.bk
 Cargo.lock
 /logs
-
 .history
+
+# bd (beads) is a local-only issue tracker — the database, agent hooks,
+# skills, and workflow config below are developer-local, never published.
+.beads/
+.claude/
+.agents/
+AGENTS.md
+CLAUDE.md
